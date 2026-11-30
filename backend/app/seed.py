@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+import json
 
 from sqlalchemy.orm import Session
 
@@ -52,6 +53,28 @@ def seed_database(db: Session) -> None:
         db.add(Enrollment(course_id=course.id, student_id=student.id))
     db.flush()
 
+    two_sum_starters = {
+        "python": (
+            "import sys\n"
+            "lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]\n"
+            "# Read target and nums, print 'i j' or '-1'\n"
+        ),
+        "node": (
+            "const fs = require('fs');\n"
+            "const lines = fs.readFileSync(0, 'utf8').trim().split(/\\r?\\n/);\n"
+            "// Read target and nums, print 'i j' or '-1'\n"
+        ),
+        "java": (
+            "import java.util.*;\n\n"
+            "public class Main {\n"
+            "  public static void main(String[] args) {\n"
+            "    Scanner sc = new Scanner(System.in);\n"
+            "    // Read target and nums, print 'i j' or '-1'\n"
+            "  }\n"
+            "}\n"
+        ),
+    }
+
     # Assignment 1: Two Sum I/O (5 tests)
     a1 = Assignment(
         course_id=course.id,
@@ -61,11 +84,16 @@ def seed_database(db: Session) -> None:
             "Print the 0-based indices `i j` (with `i < j`) of the unique pair whose values sum to target.\n"
             "Print `-1` if no valid pair exists."
         ),
-        allowed_languages="python",
-        time_limit_ms=2000,
+        allowed_languages="python,node,java",
+        time_limit_ms=3000,
         max_score=100.0,
         due_at=now + timedelta(days=7),
         is_published=True,
+        comparator_type="whitespace_normalized",
+        grace_minutes=15,
+        late_penalty_per_day_pct=10.0,
+        grading_policy="best",
+        starter_code_json=json.dumps(two_sum_starters),
     )
     db.add(a1)
     db.flush()
@@ -98,11 +126,15 @@ def seed_database(db: Session) -> None:
             "Read a string containing brackets `()[]{}` and other characters.\n"
             "Print `VALID` if every opening bracket is closed in the correct nested order, otherwise print `INVALID`."
         ),
-        allowed_languages="python",
-        time_limit_ms=2000,
+        allowed_languages="python,node,java",
+        time_limit_ms=3000,
         max_score=100.0,
         due_at=now + timedelta(days=10),
         is_published=True,
+        comparator_type="whitespace_normalized",
+        grace_minutes=15,
+        late_penalty_per_day_pct=10.0,
+        grading_policy="best",
     )
     db.add(a2)
     db.flush()
@@ -136,11 +168,15 @@ def seed_database(db: Session) -> None:
             "Count occurrences of `INFO`, `WARN`, and `ERROR` and output one line:\n"
             "`INFO:<count> WARN:<count> ERROR:<count>`."
         ),
-        allowed_languages="python",
-        time_limit_ms=2000,
+        allowed_languages="python,node,java",
+        time_limit_ms=3000,
         max_score=100.0,
         due_at=now + timedelta(days=14),
         is_published=True,
+        comparator_type="whitespace_normalized",
+        grace_minutes=15,
+        late_penalty_per_day_pct=10.0,
+        grading_policy="best",
     )
     db.add(a3)
     db.flush()
@@ -167,7 +203,6 @@ def seed_database(db: Session) -> None:
 
     db.commit()
 
-    # Sample passing and partial/failing submissions
     two_sum_pass = (
         "import sys\n"
         "lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]\n"

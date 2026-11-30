@@ -1,24 +1,45 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import json
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.auth import ensure_assignment_access, ensure_course_access, get_current_user, require_instructor
 from app.database import get_db
-from app.models import Assignment, TestCase, User
+from app.models import Assignment, RegradeRun, TestCase, User
+from app.runner.registry import canonical_language
 from app.schemas import (
+    AssignmentAnalyticsOut,
     AssignmentCreate,
     AssignmentOut,
     AssignmentUpdate,
+    RegradeRequest,
+    RegradeRunOut,
+    SimilarityPairOut,
     TestCaseCreate,
     TestCaseOut,
     TestCaseUpdate,
 )
+from app.services.analytics import build_assignment_analytics
 from app.services.grading import serialize_test_case
+from app.services.regrade import regrade_assignment, serialize_regrade_run
+from app.services.similarity import compute_assignment_similarity
+from app.services.zip_upload import import_test_cases_from_zip
 
 router = APIRouter(tags=["assignments"])
 
 
+def _parse_starter_code(raw: str) -> dict[str, str]:
+    try:
+        parsed = json.loads(raw or "{}")
+        if isinstance(parsed, dict):
+            return {str(k): str(v) for k, v in parsed.items()}
+    except json.JSONDecodeError:
+        pass
+    return {}
+
+
 def _serialize_assignment(assignment: Assignment, is_instructor: bool) -> AssignmentOut:
-    langs = [lang.strip() for lang in assignment.allowed_languages.split(",") if lang.strip()]
+    langs = [canonical_language(lang) for lang in assignment.allowed_languages.split(",") if lang.strip()]
     return AssignmentOut(
         id=assignment.id,
         course_id=assignment.course_id,
@@ -30,6 +51,13 @@ def _serialize_assignment(assignment: Assignment, is_instructor: bool) -> Assign
         due_at=assignment.due_at,
         is_published=assignment.is_published,
         created_at=assignment.created_at,
+        comparator_type=assignment.comparator_type,
+        float_epsilon=assignment.float_epsilon,
+        grace_minutes=assignment.grace_minutes,
+        late_penalty_per_day_pct=assignment.late_penalty_per_day_pct,
+        hard_cutoff_at=assignment.hard_cutoff_at,
+        grading_policy=assignment.grading_policy,
+        starter_code=_parse_starter_code(assignment.starter_code_json),
         test_cases=[serialize_test_case(tc, is_instructor) for tc in assignment.test_cases],
     )
 
@@ -61,7 +89,11 @@ def create_assignment(
     db: Session = Depends(get_db),
 ):
     ensure_course_access(db, course_id, instructor)
-    langs = ",".join(lang.strip().lower() for lang in payload.allowed_languages if lang.strip()) or "python"
+    langs = ",".join(
+        dict.fromkeys(canonical_language(lang) for lang in payload.allowed_languages if lang.strip())
+    ) or "python"
+    starter_clean = {canonical_language(k): v for k, v in payload.starter_code.items()}
+
     assignment = Assignment(
         course_id=course_id,
         title=payload.title.strip(),
@@ -71,6 +103,13 @@ def create_assignment(
         max_score=payload.max_score,
         due_at=payload.due_at,
         is_published=payload.is_published,
+        comparator_type=payload.comparator_type,
+        float_epsilon=payload.float_epsilon,
+        grace_minutes=payload.grace_minutes,
+        late_penalty_per_day_pct=payload.late_penalty_per_day_pct,
+        hard_cutoff_at=payload.hard_cutoff_at,
+        grading_policy=payload.grading_policy,
+        starter_code_json=json.dumps(starter_clean),
     )
     db.add(assignment)
     db.flush()
@@ -117,7 +156,7 @@ def update_assignment(
         assignment.description = payload.description.strip()
     if payload.allowed_languages is not None:
         assignment.allowed_languages = ",".join(
-            lang.strip().lower() for lang in payload.allowed_languages if lang.strip()
+            dict.fromkeys(canonical_language(lang) for lang in payload.allowed_languages if lang.strip())
         ) or "python"
     if payload.time_limit_ms is not None:
         assignment.time_limit_ms = payload.time_limit_ms
@@ -127,6 +166,21 @@ def update_assignment(
         assignment.due_at = payload.due_at
     if payload.is_published is not None:
         assignment.is_published = payload.is_published
+    if payload.comparator_type is not None:
+        assignment.comparator_type = payload.comparator_type
+    if payload.float_epsilon is not None:
+        assignment.float_epsilon = payload.float_epsilon
+    if payload.grace_minutes is not None:
+        assignment.grace_minutes = payload.grace_minutes
+    if payload.late_penalty_per_day_pct is not None:
+        assignment.late_penalty_per_day_pct = payload.late_penalty_per_day_pct
+    if payload.hard_cutoff_at is not None:
+        assignment.hard_cutoff_at = payload.hard_cutoff_at
+    if payload.grading_policy is not None:
+        assignment.grading_policy = payload.grading_policy
+    if payload.starter_code is not None:
+        starter_clean = {canonical_language(k): v for k, v in payload.starter_code.items()}
+        assignment.starter_code_json = json.dumps(starter_clean)
 
     db.commit()
     db.refresh(assignment)
@@ -171,6 +225,24 @@ def add_test_case(
     return serialize_test_case(tc, is_instructor=True)
 
 
+@router.post(
+    "/api/assignments/{assignment_id}/test-cases/upload-zip",
+    response_model=list[TestCaseOut],
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_test_cases_zip(
+    assignment_id: int,
+    file: UploadFile = File(...),
+    replace: bool = Form(default=False),
+    instructor: User = Depends(require_instructor),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_assignment_access(db, assignment_id, instructor)
+    raw_bytes = await file.read()
+    created = import_test_cases_from_zip(db, assignment, raw_bytes, replace_existing=replace)
+    return [serialize_test_case(tc, is_instructor=True) for tc in created]
+
+
 @router.patch("/api/test-cases/{test_case_id}", response_model=TestCaseOut)
 def update_test_case(
     test_case_id: int,
@@ -213,3 +285,52 @@ def delete_test_case(
     ensure_assignment_access(db, tc.assignment_id, instructor)
     db.delete(tc)
     db.commit()
+
+
+@router.post("/api/assignments/{assignment_id}/regrade", response_model=RegradeRunOut)
+def trigger_regrade(
+    assignment_id: int,
+    payload: RegradeRequest = RegradeRequest(),
+    instructor: User = Depends(require_instructor),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_assignment_access(db, assignment_id, instructor)
+    run = regrade_assignment(db, assignment, instructor, reason=payload.reason.strip())
+    return serialize_regrade_run(run)
+
+
+@router.get("/api/assignments/{assignment_id}/regrade-runs", response_model=list[RegradeRunOut])
+def list_regrade_runs(
+    assignment_id: int,
+    instructor: User = Depends(require_instructor),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_assignment_access(db, assignment_id, instructor)
+    runs = (
+        db.query(RegradeRun)
+        .filter(RegradeRun.assignment_id == assignment.id)
+        .order_by(RegradeRun.created_at.desc(), RegradeRun.id.desc())
+        .all()
+    )
+    return [serialize_regrade_run(r) for r in runs]
+
+
+@router.get("/api/assignments/{assignment_id}/similarity", response_model=list[SimilarityPairOut])
+def get_assignment_similarity(
+    assignment_id: int,
+    min_similarity: float = Query(default=0.0, ge=0.0, le=1.0),
+    instructor: User = Depends(require_instructor),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_assignment_access(db, assignment_id, instructor)
+    return compute_assignment_similarity(db, assignment.id, min_similarity=min_similarity)
+
+
+@router.get("/api/assignments/{assignment_id}/analytics", response_model=AssignmentAnalyticsOut)
+def get_assignment_analytics(
+    assignment_id: int,
+    instructor: User = Depends(require_instructor),
+    db: Session = Depends(get_db),
+):
+    assignment = ensure_assignment_access(db, assignment_id, instructor)
+    return build_assignment_analytics(db, assignment)
