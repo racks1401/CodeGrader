@@ -1,0 +1,178 @@
+from datetime import datetime, timezone
+
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.database import Base
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)  # "instructor" | "student"
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    taught_courses: Mapped[list["Course"]] = relationship(
+        back_populates="instructor", cascade="all, delete-orphan"
+    )
+    enrollments: Mapped[list["Enrollment"]] = relationship(
+        back_populates="student", cascade="all, delete-orphan"
+    )
+    submissions: Mapped[list["Submission"]] = relationship(
+        back_populates="student", cascade="all, delete-orphan"
+    )
+
+
+class Course(Base):
+    __tablename__ = "courses"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    instructor_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    instructor: Mapped["User"] = relationship(back_populates="taught_courses")
+    enrollments: Mapped[list["Enrollment"]] = relationship(
+        back_populates="course", cascade="all, delete-orphan"
+    )
+    assignments: Mapped[list["Assignment"]] = relationship(
+        back_populates="course", cascade="all, delete-orphan", order_by="Assignment.id"
+    )
+
+
+class Enrollment(Base):
+    __tablename__ = "enrollments"
+    __table_args__ = (
+        UniqueConstraint("course_id", "student_id", name="uq_course_student"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    course_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    student_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    course: Mapped["Course"] = relationship(back_populates="enrollments")
+    student: Mapped["User"] = relationship(back_populates="enrollments")
+
+
+class Assignment(Base):
+    __tablename__ = "assignments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    course_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("courses.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False)
+    allowed_languages: Mapped[str] = mapped_column(String(100), default="python", nullable=False)
+    time_limit_ms: Mapped[int] = mapped_column(Integer, default=2000, nullable=False)
+    max_score: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
+    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_published: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    course: Mapped["Course"] = relationship(back_populates="assignments")
+    test_cases: Mapped[list["TestCase"]] = relationship(
+        back_populates="assignment",
+        cascade="all, delete-orphan",
+        order_by="TestCase.order_index",
+    )
+    submissions: Mapped[list["Submission"]] = relationship(
+        back_populates="assignment",
+        cascade="all, delete-orphan",
+        order_by="Submission.submitted_at.desc()",
+    )
+
+
+class TestCase(Base):
+    __tablename__ = "test_cases"
+    __table_args__ = (Index("ix_test_cases_assignment_order", "assignment_id", "order_index"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    assignment_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    stdin_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    expected_stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    is_hidden: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    points: Mapped[float] = mapped_column(Float, default=10.0, nullable=False)
+    order_index: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    assignment: Mapped["Assignment"] = relationship(back_populates="test_cases")
+    results: Mapped[list["SubmissionResult"]] = relationship(
+        back_populates="test_case", cascade="all, delete-orphan"
+    )
+
+
+class Submission(Base):
+    __tablename__ = "submissions"
+    __table_args__ = (
+        Index("ix_submissions_assignment_student", "assignment_id", "student_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    assignment_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    student_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    language: Mapped[str] = mapped_column(String(30), default="python", nullable=False)
+    source_code: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
+    total_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    max_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    compile_error_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    assignment: Mapped["Assignment"] = relationship(back_populates="submissions")
+    student: Mapped["User"] = relationship(back_populates="submissions")
+    results: Mapped[list["SubmissionResult"]] = relationship(
+        back_populates="submission", cascade="all, delete-orphan", order_by="SubmissionResult.id"
+    )
+
+
+class SubmissionResult(Base):
+    __tablename__ = "submission_results"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    submission_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    test_case_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("test_cases.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(String(30), nullable=False)  # pass | fail | timeout | runtime_error
+    actual_stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    stderr_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    points_awarded: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+
+    submission: Mapped["Submission"] = relationship(back_populates="results")
+    test_case: Mapped["TestCase"] = relationship(back_populates="results")
