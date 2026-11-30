@@ -1,0 +1,213 @@
+from datetime import datetime, timedelta, timezone
+
+from sqlalchemy.orm import Session
+
+from app.auth import hash_password
+from app.models import Assignment, Course, Enrollment, TestCase, User
+from app.services.grading import evaluate_submission
+
+
+def seed_database(db: Session) -> None:
+    if db.query(User).first() is not None:
+        return
+
+    now = datetime.now(timezone.utc)
+
+    instructor = User(
+        name="Prof. Ada Lovelace",
+        email="instructor@codegrader.edu",
+        password_hash=hash_password("instructor123"),
+        role="instructor",
+    )
+    alice = User(
+        name="Alice Chen",
+        email="alice@codegrader.edu",
+        password_hash=hash_password("student123"),
+        role="student",
+    )
+    bob = User(
+        name="Bob Patel",
+        email="bob@codegrader.edu",
+        password_hash=hash_password("student123"),
+        role="student",
+    )
+    charlie = User(
+        name="Charlie Kim",
+        email="charlie@codegrader.edu",
+        password_hash=hash_password("student123"),
+        role="student",
+    )
+    db.add_all([instructor, alice, bob, charlie])
+    db.flush()
+
+    course = Course(
+        code="CS101",
+        title="Algorithms & Automated Problem Solving",
+        instructor_id=instructor.id,
+    )
+    db.add(course)
+    db.flush()
+
+    for student in (alice, bob, charlie):
+        db.add(Enrollment(course_id=course.id, student_id=student.id))
+    db.flush()
+
+    # Assignment 1: Two Sum I/O (5 tests)
+    a1 = Assignment(
+        course_id=course.id,
+        title="Two Sum I/O",
+        description=(
+            "Read a target integer on the first line and space-separated integers on the second line.\n"
+            "Print the 0-based indices `i j` (with `i < j`) of the unique pair whose values sum to target.\n"
+            "Print `-1` if no valid pair exists."
+        ),
+        allowed_languages="python",
+        time_limit_ms=2000,
+        max_score=100.0,
+        due_at=now + timedelta(days=7),
+        is_published=True,
+    )
+    db.add(a1)
+    db.flush()
+
+    a1_tests = [
+        ("Sample Basic Pair", "9\n2 7 11 15\n", "0 1", False, 20.0, 0),
+        ("Sample Negative Numbers", "-3\n4 -7 1 5\n", "0 1", False, 20.0, 1),
+        ("Hidden Duplicate Value", "6\n3 3\n", "0 1", True, 20.0, 2),
+        ("Hidden No Solution", "10\n1 2 3 4\n", "-1", True, 20.0, 3),
+        ("Hidden Larger Input", "100\n10 20 30 40 60 70\n", "3 4", True, 20.0, 4),
+    ]
+    for name, stdin_t, stdout_t, hidden, pts, idx in a1_tests:
+        db.add(
+            TestCase(
+                assignment_id=a1.id,
+                name=name,
+                stdin_text=stdin_t,
+                expected_stdout=stdout_t,
+                is_hidden=hidden,
+                points=pts,
+                order_index=idx,
+            )
+        )
+
+    # Assignment 2: Balanced Brackets (5 tests)
+    a2 = Assignment(
+        course_id=course.id,
+        title="Balanced Brackets",
+        description=(
+            "Read a string containing brackets `()[]{}` and other characters.\n"
+            "Print `VALID` if every opening bracket is closed in the correct nested order, otherwise print `INVALID`."
+        ),
+        allowed_languages="python",
+        time_limit_ms=2000,
+        max_score=100.0,
+        due_at=now + timedelta(days=10),
+        is_published=True,
+    )
+    db.add(a2)
+    db.flush()
+
+    a2_tests = [
+        ("Sample Simple Valid", "({[]})\n", "VALID", False, 20.0, 0),
+        ("Sample Mismatched", "([)]\n", "INVALID", False, 20.0, 1),
+        ("Hidden Empty String", "\n", "VALID", True, 20.0, 2),
+        ("Hidden Unclosed Open", "(((\n", "INVALID", True, 20.0, 3),
+        ("Hidden Code Snippet", "fn(a[0] + {b: 1})\n", "VALID", True, 20.0, 4),
+    ]
+    for name, stdin_t, stdout_t, hidden, pts, idx in a2_tests:
+        db.add(
+            TestCase(
+                assignment_id=a2.id,
+                name=name,
+                stdin_text=stdin_t,
+                expected_stdout=stdout_t,
+                is_hidden=hidden,
+                points=pts,
+                order_index=idx,
+            )
+        )
+
+    # Assignment 3: Log Line Aggregator (5 tests)
+    a3 = Assignment(
+        course_id=course.id,
+        title="Log Line Aggregator",
+        description=(
+            "Read an integer N followed by N log lines formatted as `LEVEL message`.\n"
+            "Count occurrences of `INFO`, `WARN`, and `ERROR` and output one line:\n"
+            "`INFO:<count> WARN:<count> ERROR:<count>`."
+        ),
+        allowed_languages="python",
+        time_limit_ms=2000,
+        max_score=100.0,
+        due_at=now + timedelta(days=14),
+        is_published=True,
+    )
+    db.add(a3)
+    db.flush()
+
+    a3_tests = [
+        ("Sample Mixed Logs", "4\nINFO boot\nWARN slow disk\nERROR timeout\nINFO ready\n", "INFO:2 WARN:1 ERROR:1", False, 20.0, 0),
+        ("Sample Only Errors", "2\nERROR fail1\nERROR fail2\n", "INFO:0 WARN:0 ERROR:2", False, 20.0, 1),
+        ("Hidden Zero Lines", "0\n", "INFO:0 WARN:0 ERROR:0", True, 20.0, 2),
+        ("Hidden Unknown Level Ignored", "3\nDEBUG trace\nWARN mem\nINFO ok\n", "INFO:1 WARN:1 ERROR:0", True, 20.0, 3),
+        ("Hidden Extra Spaces", "2\nINFO   started  \nERROR   crashed\n", "INFO:1 WARN:0 ERROR:1", True, 20.0, 4),
+    ]
+    for name, stdin_t, stdout_t, hidden, pts, idx in a3_tests:
+        db.add(
+            TestCase(
+                assignment_id=a3.id,
+                name=name,
+                stdin_text=stdin_t,
+                expected_stdout=stdout_t,
+                is_hidden=hidden,
+                points=pts,
+                order_index=idx,
+            )
+        )
+
+    db.commit()
+
+    # Sample passing and partial/failing submissions
+    two_sum_pass = (
+        "import sys\n"
+        "lines = [l.strip() for l in sys.stdin.read().splitlines() if l.strip()]\n"
+        "target = int(lines[0])\n"
+        "nums = list(map(int, lines[1].split()))\n"
+        "seen = {}\n"
+        "ans = '-1'\n"
+        "for i, x in enumerate(nums):\n"
+        "    if target - x in seen:\n"
+        "        ans = f'{seen[target - x]} {i}'\n"
+        "        break\n"
+        "    seen[x] = i\n"
+        "print(ans)\n"
+    )
+    two_sum_partial = (
+        "target = int(input())\n"
+        "nums = list(map(int, input().split()))\n"
+        "for i in range(len(nums)):\n"
+        "    for j in range(i + 1, len(nums)):\n"
+        "        if nums[i] + nums[j] == target:\n"
+        "            print(i, j)\n"
+        "            raise SystemExit(0)\n"
+        "# forgot -1 for no solution\n"
+    )
+    brackets_pass = (
+        "import sys\n"
+        "s = sys.stdin.read().strip()\n"
+        "pairs = {')': '(', ']': '[', '}': '{'}\n"
+        "stack = []\n"
+        "ok = True\n"
+        "for ch in s:\n"
+        "    if ch in '([{':\n"
+        "        stack.append(ch)\n"
+        "    elif ch in pairs:\n"
+        "        if not stack or stack.pop() != pairs[ch]:\n"
+        "            ok = False\n"
+        "            break\n"
+        "print('VALID' if ok and not stack else 'INVALID')\n"
+    )
+
+    evaluate_submission(db, a1, alice, "python", two_sum_pass)
+    evaluate_submission(db, a1, bob, "python", two_sum_partial)
+    evaluate_submission(db, a2, alice, "python", brackets_pass)
