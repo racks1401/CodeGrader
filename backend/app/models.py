@@ -27,7 +27,7 @@ class User(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)  # "instructor" | "student"
+    role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     taught_courses: Mapped[list["Course"]] = relationship(
@@ -96,6 +96,15 @@ class Assignment(Base):
     is_published: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+    # V2 fields
+    comparator_type: Mapped[str] = mapped_column(String(40), default="whitespace_normalized", nullable=False)
+    float_epsilon: Mapped[float] = mapped_column(Float, default=1e-6, nullable=False)
+    grace_minutes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    late_penalty_per_day_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    hard_cutoff_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    grading_policy: Mapped[str] = mapped_column(String(20), default="best", nullable=False)
+    starter_code_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+
     course: Mapped["Course"] = relationship(back_populates="assignments")
     test_cases: Mapped[list["TestCase"]] = relationship(
         back_populates="assignment",
@@ -106,6 +115,11 @@ class Assignment(Base):
         back_populates="assignment",
         cascade="all, delete-orphan",
         order_by="Submission.submitted_at.desc()",
+    )
+    regrade_runs: Mapped[list["RegradeRun"]] = relationship(
+        back_populates="assignment",
+        cascade="all, delete-orphan",
+        order_by="RegradeRun.created_at.desc()",
     )
 
 
@@ -151,10 +165,25 @@ class Submission(Base):
     compile_error_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
     submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
+    # V2 fields
+    raw_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    late_penalty_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    final_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    is_late: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    late_days: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    manual_adjustment_points: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    override_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    override_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+
     assignment: Mapped["Assignment"] = relationship(back_populates="submissions")
     student: Mapped["User"] = relationship(back_populates="submissions")
     results: Mapped[list["SubmissionResult"]] = relationship(
         back_populates="submission", cascade="all, delete-orphan", order_by="SubmissionResult.id"
+    )
+    comments: Mapped[list["SubmissionComment"]] = relationship(
+        back_populates="submission",
+        cascade="all, delete-orphan",
+        order_by="SubmissionComment.line_number, SubmissionComment.id",
     )
 
 
@@ -168,11 +197,79 @@ class SubmissionResult(Base):
     test_case_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("test_cases.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    status: Mapped[str] = mapped_column(String(30), nullable=False)  # pass | fail | timeout | runtime_error
+    status: Mapped[str] = mapped_column(String(30), nullable=False)
     actual_stdout: Mapped[str] = mapped_column(Text, default="", nullable=False)
     stderr_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     points_awarded: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
+    # V2 telemetry fields
+    output_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    peak_memory_kb: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
     submission: Mapped["Submission"] = relationship(back_populates="results")
     test_case: Mapped["TestCase"] = relationship(back_populates="results")
+
+
+class RegradeRun(Base):
+    __tablename__ = "regrade_runs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    assignment_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("assignments.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    triggered_by_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    reason: Mapped[str] = mapped_column(String(255), default="Test suite updated", nullable=False)
+    total_submissions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    changed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    assignment: Mapped["Assignment"] = relationship(back_populates="regrade_runs")
+    triggered_by: Mapped["User"] = relationship()
+    diffs: Mapped[list["RegradeDiff"]] = relationship(
+        back_populates="regrade_run", cascade="all, delete-orphan", order_by="RegradeDiff.id"
+    )
+
+
+class RegradeDiff(Base):
+    __tablename__ = "regrade_diffs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    regrade_run_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("regrade_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    submission_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False
+    )
+    student_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    old_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    new_status: Mapped[str] = mapped_column(String(30), nullable=False)
+    old_raw_score: Mapped[float] = mapped_column(Float, nullable=False)
+    new_raw_score: Mapped[float] = mapped_column(Float, nullable=False)
+    old_final_score: Mapped[float] = mapped_column(Float, nullable=False)
+    new_final_score: Mapped[float] = mapped_column(Float, nullable=False)
+
+    regrade_run: Mapped["RegradeRun"] = relationship(back_populates="diffs")
+    student: Mapped["User"] = relationship()
+
+
+class SubmissionComment(Base):
+    __tablename__ = "submission_comments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
+    submission_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    author_id: Mapped[int] = mapped_column(
+        Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    line_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    comment_text: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    submission: Mapped["Submission"] = relationship(back_populates="comments")
+    author: Mapped["User"] = relationship()
