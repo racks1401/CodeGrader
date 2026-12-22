@@ -10,6 +10,7 @@ _LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _BASIC_ACCOUNTING_INFORMATION = 1
 _EXTENDED_LIMIT_INFORMATION = 9
 _MAX_PROCESSES = 32
+_PROGRAM_AND_CONSOLE_HOST = 2
 
 
 class _BasicLimits(ctypes.Structure):
@@ -96,7 +97,7 @@ class WindowsJob:
         _kernel32.QueryInformationJobObject(
             self._handle, _BASIC_ACCOUNTING_INFORMATION, ctypes.byref(usage), ctypes.sizeof(usage), None
         )
-        if usage.TotalProcesses > 1:
+        if usage.TotalProcesses > _PROGRAM_AND_CONSOLE_HOST:
             return 0
         counters = _MemoryCounters(cb=ctypes.sizeof(_MemoryCounters))
         ok = _kernel32.K32GetProcessMemoryInfo(self._process, ctypes.byref(counters), counters.cb)
