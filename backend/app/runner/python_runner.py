@@ -8,35 +8,34 @@ from app.runner.base import (
     LanguageRunner,
     RunResult,
     build_stripped_env,
-    execute_subprocess,
 )
+
+# The base interpreter keeps student code away from the packages in the server's venv.
+_PYTHON = getattr(sys, "_base_executable", None) or sys.executable
+_SYNTAX_CHECK = "import sys; compile(open(sys.argv[1], encoding='utf-8').read(), 'solution.py', 'exec')"
 
 
 class PythonRunner(LanguageRunner):
     language_id = "python"
+    label = "Python"
+
+    def is_available(self) -> bool:
+        return True
 
     def prepare(self, workdir: Path, source_code: str, compile_timeout_ms: int) -> CompileResult:
         script_path = workdir / "solution.py"
         script_path.write_text(source_code, encoding="utf-8")
-        return CompileResult(success=True, entrypoint_path=script_path)
-
-    def run_case(
-        self,
-        workdir: Path,
-        compile_result: CompileResult,
-        stdin_text: str,
-        time_limit_ms: int,
-        max_output_bytes: int | None = None,
-    ) -> RunResult:
-        script_path = compile_result.entrypoint_path or (workdir / "solution.py")
-        return execute_subprocess(
-            cmd=[sys.executable, str(script_path)],
-            workdir=workdir,
-            stdin_text=stdin_text,
-            timeout_ms=time_limit_ms,
-            max_output_bytes=max_output_bytes,
-            max_memory_mb=settings.max_memory_mb,
+        checked = self._compile(
+            [_PYTHON, "-s", "-c", _SYNTAX_CHECK, str(script_path)], workdir, compile_timeout_ms, script_path
         )
+        if not checked.success:
+            _, _, tail = checked.error_excerpt.partition('File "solution.py"')
+            if tail:
+                checked.error_excerpt = f'File "solution.py"{tail}'
+        return checked
+
+    def command(self, workdir: Path, compile_result: CompileResult) -> list[str]:
+        return [_PYTHON, "-s", str(compile_result.entrypoint_path or (workdir / "solution.py"))]
 
 
 def run_python_code(
@@ -46,9 +45,8 @@ def run_python_code(
     max_output_bytes: int | None = None,
 ) -> RunResult:
     runner = PythonRunner()
-    temp_dir = tempfile.TemporaryDirectory(prefix="codegrader_")
-    try:
-        workdir = Path(temp_dir.name)
+    with tempfile.TemporaryDirectory(prefix="codegrader_", ignore_cleanup_errors=True) as tmp:
+        workdir = Path(tmp)
         compiled = runner.prepare(workdir, source_code, settings.compile_timeout_ms)
         return runner.run_case(
             workdir=workdir,
@@ -57,11 +55,6 @@ def run_python_code(
             time_limit_ms=time_limit_ms or settings.default_time_limit_ms,
             max_output_bytes=max_output_bytes,
         )
-    finally:
-        try:
-            temp_dir.cleanup()
-        except Exception:
-            pass
 
 
 __all__ = ["PythonRunner", "RunResult", "build_stripped_env", "run_python_code"]
