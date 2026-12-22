@@ -7,6 +7,7 @@ _LIMIT_ACTIVE_PROCESS = 0x00000008
 _LIMIT_PROCESS_MEMORY = 0x00000100
 _LIMIT_DIE_ON_UNHANDLED_EXCEPTION = 0x00000400
 _LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_BASIC_ACCOUNTING_INFORMATION = 1
 _EXTENDED_LIMIT_INFORMATION = 9
 _MAX_PROCESSES = 32
 
@@ -36,6 +37,25 @@ class _ExtendedLimits(ctypes.Structure):
     ]
 
 
+class _Accounting(ctypes.Structure):
+    _fields_ = [
+        ("Times", ctypes.c_int64 * 4),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
+class _MemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("PageFaultCount", wintypes.DWORD),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("Other", ctypes.c_size_t * 7),
+    ]
+
+
 _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 _kernel32.CreateJobObjectW.restype = wintypes.HANDLE
 _kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
@@ -43,6 +63,7 @@ _kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, cty
 _kernel32.QueryInformationJobObject.argtypes = [
     wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p,
 ]
+_kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
 _kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
 _kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
 _kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -54,6 +75,7 @@ class WindowsJob:
     """Holds a student process and its children so they share limits and die together."""
 
     def __init__(self, process_handle: int, max_memory_mb: int | None):
+        self._process = process_handle
         self._handle = _kernel32.CreateJobObjectW(None, None)
         limits = _ExtendedLimits()
         flags = _LIMIT_ACTIVE_PROCESS | _LIMIT_DIE_ON_UNHANDLED_EXCEPTION | _LIMIT_KILL_ON_JOB_CLOSE
@@ -69,11 +91,16 @@ class WindowsJob:
         _ntdll.NtResumeProcess(process_handle)
 
     def peak_memory_kb(self) -> int:
-        limits = _ExtendedLimits()
-        ok = _kernel32.QueryInformationJobObject(
-            self._handle, _EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits), None
+        """Return 0 when the program started others, such as the java.exe launcher, as their peak is unknown."""
+        usage = _Accounting()
+        _kernel32.QueryInformationJobObject(
+            self._handle, _BASIC_ACCOUNTING_INFORMATION, ctypes.byref(usage), ctypes.sizeof(usage), None
         )
-        return int(limits.PeakProcessMemoryUsed // 1024) if ok else 0
+        if usage.TotalProcesses > 1:
+            return 0
+        counters = _MemoryCounters(cb=ctypes.sizeof(_MemoryCounters))
+        ok = _kernel32.K32GetProcessMemoryInfo(self._process, ctypes.byref(counters), counters.cb)
+        return int(counters.PeakWorkingSetSize // 1024) if ok else 0
 
     def terminate(self) -> None:
         _kernel32.TerminateJobObject(self._handle, 1)
