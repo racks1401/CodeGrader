@@ -1,290 +1,150 @@
+import { clearSession, getToken, SESSION_ENDED } from "./session";
 import type {
   Assignment,
   AssignmentAnalytics,
-  ComparatorType,
+  AssignmentSettings,
+  BulkEnrollResult,
   Course,
+  CustomRun,
   DryRunOut,
   Enrollment,
   GradebookEntry,
-  GradingPolicy,
+  Meta,
   RegradeRun,
+  Role,
+  SimilarityComparison,
   SimilarityPair,
   Submission,
   SubmissionComment,
+  SubmissionSummary,
   TestCase,
+  TestCaseInput,
   TokenResponse,
   User,
 } from "./types";
 
-const TOKEN_KEY = "codegrader_token";
-const USER_KEY = "codegrader_user";
-
-export function getStoredToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
-}
-
-export function getStoredUser(): User | null {
-  const raw = localStorage.getItem(USER_KEY);
-  if (!raw) return null;
-  try {
-    return JSON.parse(raw) as User;
-  } catch {
-    return null;
-  }
-}
-
-export function storeAuth(token: string, user: User): void {
-  localStorage.setItem(TOKEN_KEY, token);
-  localStorage.setItem(USER_KEY, JSON.stringify(user));
-}
-
-export function clearAuth(): void {
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(USER_KEY);
-}
-
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
-  const headers = new Headers(options.headers);
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-  if (!(options.body instanceof FormData) && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
-
-  const res = await fetch(path, { ...options, headers });
-  if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    try {
-      const data = await res.json();
-      if (data?.detail) {
-        message = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail);
-      }
-    } catch {
-      // ignore
-    }
-    throw new Error(message);
-  }
-  if (res.status === 204) {
-    return undefined as T;
-  }
-  return (await res.json()) as T;
-}
-
-async function requestText(path: string): Promise<string> {
-  const token = getStoredToken();
+async function send(method: string, path: string, body?: unknown): Promise<Response> {
   const headers = new Headers();
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
+  const token = getToken();
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  const isForm = body instanceof FormData;
+  if (body !== undefined && !isForm) headers.set("Content-Type", "application/json");
+
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: isForm ? body : body === undefined ? undefined : JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("Could not reach the server, check your connection");
   }
-  const res = await fetch(path, { headers });
-  if (!res.ok) {
-    throw new Error(`Export failed (${res.status})`);
+  if (res.ok) return res;
+  if (res.status === 401 && token) {
+    clearSession();
+    window.dispatchEvent(new Event(SESSION_ENDED));
   }
-  return await res.text();
+  const data = await res.json().catch(() => null);
+  throw new Error(typeof data?.detail === "string" ? data.detail : `Request failed (${res.status})`);
+}
+
+async function json<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const res = await send(method, path, body);
+  return res.status === 204 ? (undefined as T) : ((await res.json()) as T);
+}
+
+const get = <T>(path: string) => json<T>("GET", path);
+const post = <T>(path: string, body?: unknown) => json<T>("POST", path, body);
+const patch = <T>(path: string, body: unknown) => json<T>("PATCH", path, body);
+const del = (path: string) => json<void>("DELETE", path);
+
+export interface GradeInput {
+  manual_adjustment_points: number;
+  override_score: number | null;
+  clear_override: boolean;
+  override_reason: string;
 }
 
 export const api = {
-  login(email: string, password: string): Promise<TokenResponse> {
-    return request("/api/auth/login", {
-      method: "POST",
-      body: JSON.stringify({ email, password }),
-    });
-  },
+  meta: () => get<Meta>("/api/meta"),
 
-  register(
-    name: string,
-    email: string,
-    password: string,
-    role: "instructor" | "student"
-  ): Promise<TokenResponse> {
-    return request("/api/auth/register", {
-      method: "POST",
-      body: JSON.stringify({ name, email, password, role }),
-    });
-  },
+  login: (email: string, password: string) =>
+    post<TokenResponse>("/api/auth/login", { email, password }),
+  register: (body: {
+    name: string;
+    email: string;
+    password: string;
+    role: Role;
+    instructor_code: string;
+  }) => post<TokenResponse>("/api/auth/register", body),
+  me: () => get<User>("/api/auth/me"),
+  changePassword: (current_password: string, new_password: string) =>
+    post<void>("/api/auth/password", { current_password, new_password }),
 
-  me(): Promise<User> {
-    return request("/api/auth/me");
-  },
+  listCourses: () => get<Course[]>("/api/courses"),
+  getCourse: (id: number) => get<Course>(`/api/courses/${id}`),
+  createCourse: (code: string, title: string) => post<Course>("/api/courses", { code, title }),
+  renameCourse: (id: number, title: string) => patch<Course>(`/api/courses/${id}`, { title }),
+  deleteCourse: (id: number) => del(`/api/courses/${id}`),
+  joinCourse: (join_code: string) => post<Course>("/api/courses/join", { join_code }),
+  resetJoinCode: (id: number) => post<Course>(`/api/courses/${id}/join-code`),
 
-  listCourses(): Promise<Course[]> {
-    return request("/api/courses");
-  },
+  listEnrollments: (courseId: number) => get<Enrollment[]>(`/api/courses/${courseId}/enrollments`),
+  enrollStudents: (courseId: number, emails: string[]) =>
+    post<BulkEnrollResult>(`/api/courses/${courseId}/enrollments/bulk`, { emails }),
+  removeEnrollment: (courseId: number, studentId: number) =>
+    del(`/api/courses/${courseId}/enrollments/${studentId}`),
 
-  createCourse(code: string, title: string): Promise<Course> {
-    return request("/api/courses", {
-      method: "POST",
-      body: JSON.stringify({ code, title }),
-    });
-  },
+  listAssignments: (courseId: number) => get<Assignment[]>(`/api/courses/${courseId}/assignments`),
+  getAssignment: (id: number) => get<Assignment>(`/api/assignments/${id}`),
+  createAssignment: (courseId: number, body: AssignmentSettings & { is_published: boolean }) =>
+    post<Assignment>(`/api/courses/${courseId}/assignments`, body),
+  updateAssignment: (id: number, body: Partial<AssignmentSettings> & { is_published?: boolean }) =>
+    patch<Assignment>(`/api/assignments/${id}`, body),
+  deleteAssignment: (id: number) => del(`/api/assignments/${id}`),
 
-  listEnrollments(courseId: number): Promise<Enrollment[]> {
-    return request(`/api/courses/${courseId}/enrollments`);
-  },
-
-  enrollStudent(courseId: number, email: string): Promise<Enrollment> {
-    return request(`/api/courses/${courseId}/enrollments`, {
-      method: "POST",
-      body: JSON.stringify({ email }),
-    });
-  },
-
-  removeEnrollment(courseId: number, studentId: number): Promise<void> {
-    return request(`/api/courses/${courseId}/enrollments/${studentId}`, {
-      method: "DELETE",
-    });
-  },
-
-  listAssignments(courseId: number): Promise<Assignment[]> {
-    return request(`/api/courses/${courseId}/assignments`);
-  },
-
-  getAssignment(assignmentId: number): Promise<Assignment> {
-    return request(`/api/assignments/${assignmentId}`);
-  },
-
-  createAssignment(
-    courseId: number,
-    payload: {
-      title: string;
-      description: string;
-      allowed_languages: string[];
-      time_limit_ms: number;
-      max_score: number;
-      due_at: string | null;
-      is_published: boolean;
-      comparator_type?: ComparatorType;
-      float_epsilon?: number;
-      grace_minutes?: number;
-      late_penalty_per_day_pct?: number;
-      hard_cutoff_at?: string | null;
-      grading_policy?: GradingPolicy;
-      starter_code?: Record<string, string>;
-      test_cases: Array<{
-        name: string;
-        stdin_text: string;
-        expected_stdout: string;
-        is_hidden: boolean;
-        points: number;
-        order_index: number;
-      }>;
-    }
-  ): Promise<Assignment> {
-    return request(`/api/courses/${courseId}/assignments`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  },
-
-  addTestCase(
-    assignmentId: number,
-    payload: {
-      name: string;
-      stdin_text: string;
-      expected_stdout: string;
-      is_hidden: boolean;
-      points: number;
-      order_index: number;
-    }
-  ): Promise<TestCase> {
-    return request(`/api/assignments/${assignmentId}/test-cases`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
-  },
-
-  uploadTestCasesZip(assignmentId: number, file: File, replace: boolean): Promise<TestCase[]> {
+  addTestCase: (assignmentId: number, body: TestCaseInput) =>
+    post<TestCase>(`/api/assignments/${assignmentId}/test-cases`, body),
+  updateTestCase: (id: number, body: Partial<TestCaseInput>) =>
+    patch<TestCase>(`/api/test-cases/${id}`, body),
+  deleteTestCase: (id: number) => del(`/api/test-cases/${id}`),
+  uploadTestCasesZip: (assignmentId: number, file: File, replace: boolean) => {
     const form = new FormData();
     form.append("file", file);
     form.append("replace", String(replace));
-    return request(`/api/assignments/${assignmentId}/test-cases/upload-zip`, {
-      method: "POST",
-      body: form,
-    });
+    return post<TestCase[]>(`/api/assignments/${assignmentId}/test-cases/upload-zip`, form);
   },
 
-  deleteTestCase(testCaseId: number): Promise<void> {
-    return request(`/api/test-cases/${testCaseId}`, { method: "DELETE" });
-  },
+  submit: (assignmentId: number, language: string, source_code: string) =>
+    post<Submission>(`/api/assignments/${assignmentId}/submissions`, { language, source_code }),
+  dryRun: (assignmentId: number, language: string, source_code: string) =>
+    post<DryRunOut>(`/api/assignments/${assignmentId}/dry-run`, { language, source_code }),
+  runCustom: (assignmentId: number, language: string, source_code: string, stdin_text: string) =>
+    post<CustomRun>(`/api/assignments/${assignmentId}/run`, { language, source_code, stdin_text }),
 
-  submitSolution(assignmentId: number, language: string, sourceCode: string): Promise<Submission> {
-    return request(`/api/assignments/${assignmentId}/submissions`, {
-      method: "POST",
-      body: JSON.stringify({ language, source_code: sourceCode }),
-    });
-  },
+  listSubmissions: (assignmentId: number) =>
+    get<SubmissionSummary[]>(`/api/assignments/${assignmentId}/submissions`),
+  getSubmission: (id: number) => get<Submission>(`/api/submissions/${id}`),
+  saveGrade: (id: number, body: GradeInput) =>
+    patch<Submission>(`/api/submissions/${id}/manual-grade`, body),
+  addComment: (id: number, line_number: number, comment_text: string) =>
+    post<SubmissionComment>(`/api/submissions/${id}/comments`, { line_number, comment_text }),
+  deleteComment: (id: number) => del(`/api/comments/${id}`),
 
-  dryRun(assignmentId: number, language: string, sourceCode: string): Promise<DryRunOut> {
-    return request(`/api/assignments/${assignmentId}/dry-run`, {
-      method: "POST",
-      body: JSON.stringify({ language, source_code: sourceCode }),
-    });
-  },
+  regrade: (assignmentId: number, reason: string) =>
+    post<RegradeRun>(`/api/assignments/${assignmentId}/regrade`, { reason }),
+  listRegradeRuns: (assignmentId: number) =>
+    get<RegradeRun[]>(`/api/assignments/${assignmentId}/regrade-runs`),
+  getSimilarity: (assignmentId: number, min: number) =>
+    get<SimilarityPair[]>(`/api/assignments/${assignmentId}/similarity?min_similarity=${min}`),
+  compare: (assignmentId: number, a: number, b: number) =>
+    get<SimilarityComparison>(`/api/assignments/${assignmentId}/similarity/compare?a=${a}&b=${b}`),
+  getAnalytics: (assignmentId: number) =>
+    get<AssignmentAnalytics>(`/api/assignments/${assignmentId}/analytics`),
 
-  listSubmissions(assignmentId: number): Promise<Submission[]> {
-    return request(`/api/assignments/${assignmentId}/submissions`);
-  },
-
-  updateManualGrade(
-    submissionId: number,
-    payload: {
-      manual_adjustment_points?: number;
-      override_score?: number | null;
-      clear_override?: boolean;
-      override_reason?: string;
-    }
-  ): Promise<Submission> {
-    return request(`/api/submissions/${submissionId}/manual-grade`, {
-      method: "PATCH",
-      body: JSON.stringify(payload),
-    });
-  },
-
-  addSubmissionComment(
-    submissionId: number,
-    lineNumber: number,
-    commentText: string
-  ): Promise<SubmissionComment> {
-    return request(`/api/submissions/${submissionId}/comments`, {
-      method: "POST",
-      body: JSON.stringify({ line_number: lineNumber, comment_text: commentText }),
-    });
-  },
-
-  deleteSubmissionComment(commentId: number): Promise<void> {
-    return request(`/api/comments/${commentId}`, { method: "DELETE" });
-  },
-
-  triggerRegrade(assignmentId: number, reason: string): Promise<RegradeRun> {
-    return request(`/api/assignments/${assignmentId}/regrade`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    });
-  },
-
-  listRegradeRuns(assignmentId: number): Promise<RegradeRun[]> {
-    return request(`/api/assignments/${assignmentId}/regrade-runs`);
-  },
-
-  getSimilarity(assignmentId: number, minSimilarity = 0): Promise<SimilarityPair[]> {
-    return request(`/api/assignments/${assignmentId}/similarity?min_similarity=${minSimilarity}`);
-  },
-
-  getAnalytics(assignmentId: number): Promise<AssignmentAnalytics> {
-    return request(`/api/assignments/${assignmentId}/analytics`);
-  },
-
-  getGradebook(courseId: number): Promise<GradebookEntry[]> {
-    return request(`/api/courses/${courseId}/gradebook`);
-  },
-
-  exportGradebookCsv(courseId: number): Promise<string> {
-    return requestText(`/api/courses/${courseId}/gradebook/export?format=csv`);
-  },
-
-  exportGradebookJson(courseId: number): Promise<GradebookEntry[]> {
-    return request(`/api/courses/${courseId}/gradebook/export?format=json`);
-  },
+  getGradebook: (courseId: number) => get<GradebookEntry[]>(`/api/courses/${courseId}/gradebook`),
+  getMyGrades: (courseId: number) => get<GradebookEntry[]>(`/api/courses/${courseId}/my-grades`),
+  exportGradebook: async (courseId: number, format: "csv" | "grid" | "json") =>
+    (await send("GET", `/api/courses/${courseId}/gradebook/export?format=${format}`)).blob(),
 };

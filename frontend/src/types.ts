@@ -16,6 +16,18 @@ export interface User {
   created_at: string;
 }
 
+export interface Language {
+  id: string;
+  label: string;
+  available: boolean;
+}
+
+export interface Meta {
+  languages: Language[];
+  demo_accounts: boolean;
+  instructor_code_required: boolean;
+}
+
 export interface TokenResponse {
   access_token: string;
   token_type: string;
@@ -30,6 +42,7 @@ export interface Course {
   instructor_name?: string | null;
   student_count: number;
   assignment_count: number;
+  join_code: string | null;
   created_at: string;
 }
 
@@ -40,6 +53,21 @@ export interface Enrollment {
   student_name: string;
   student_email: string;
   created_at: string;
+}
+
+export interface BulkEnrollResult {
+  enrolled: Enrollment[];
+  already_enrolled: string[];
+  not_found: string[];
+}
+
+export interface TestCaseInput {
+  name: string;
+  stdin_text: string;
+  expected_stdout: string;
+  is_hidden: boolean;
+  points: number;
+  order_index?: number;
 }
 
 export interface TestCase {
@@ -53,17 +81,12 @@ export interface TestCase {
   order_index: number;
 }
 
-export interface Assignment {
-  id: number;
-  course_id: number;
+export interface AssignmentSettings {
   title: string;
   description: string;
   allowed_languages: string[];
   time_limit_ms: number;
-  max_score: number;
   due_at: string | null;
-  is_published: boolean;
-  created_at: string;
   comparator_type: ComparatorType;
   float_epsilon: number;
   grace_minutes: number;
@@ -71,7 +94,54 @@ export interface Assignment {
   hard_cutoff_at: string | null;
   grading_policy: GradingPolicy;
   starter_code: Record<string, string>;
+  max_attempts: number | null;
+}
+
+export interface Assignment extends AssignmentSettings {
+  id: number;
+  course_id: number;
+  course_code: string;
+  course_title: string;
+  max_score: number;
+  is_published: boolean;
+  created_at: string;
+  stale_submission_count: number;
   test_cases: TestCase[];
+}
+
+export interface Mark {
+  name: string;
+  status: string;
+  is_hidden: boolean;
+}
+
+export interface CustomRun {
+  status: string;
+  compile_error_excerpt: string;
+  stdout: string;
+  stderr: string;
+  duration_ms: number;
+  peak_memory_kb: number;
+  output_truncated: boolean;
+}
+
+export interface SubmissionSummary {
+  id: number;
+  assignment_id: number;
+  student_id: number;
+  student_name: string;
+  student_email: string;
+  language: string;
+  status: string;
+  total_score: number;
+  max_score: number;
+  late_penalty_pct: number;
+  is_late: boolean;
+  late_days: number;
+  has_override: boolean;
+  comment_count: number;
+  submitted_at: string;
+  marks: Mark[];
 }
 
 export interface SubmissionResult {
@@ -105,8 +175,8 @@ export interface Submission {
   id: number;
   assignment_id: number;
   student_id: number;
-  student_name?: string | null;
-  student_email?: string | null;
+  student_name: string;
+  student_email: string;
   language: string;
   source_code: string;
   status: string;
@@ -177,6 +247,22 @@ export interface SimilarityPair {
   shared_shingles: number;
 }
 
+export interface ComparedSubmission {
+  submission_id: number;
+  student_name: string;
+  student_email: string;
+  submitted_at: string;
+  source_code: string;
+  matching_lines: number[];
+}
+
+export interface SimilarityComparison {
+  language: string;
+  similarity_score: number;
+  a: ComparedSubmission;
+  b: ComparedSubmission;
+}
+
 export interface TestCaseStat {
   test_case_id: number;
   name: string;
@@ -195,6 +281,12 @@ export interface AssignmentAnalytics {
   assignment_id: number;
   assignment_title: string;
   total_submissions: number;
+  enrolled_count: number;
+  submitted_count: number;
+  average_score_pct: number | null;
+  median_score_pct: number | null;
+  score_buckets: number[];
+  status_counts: Record<string, number>;
   hardest_test_case_name: string | null;
   hardest_test_pass_rate_pct: number | null;
   test_stats: TestCaseStat[];
@@ -207,6 +299,7 @@ export interface GradebookEntry {
   assignment_id: number;
   assignment_title: string;
   grading_policy: string;
+  submission_id: number | null;
   submission_count: number;
   raw_score: number;
   late_penalty_pct: number;
@@ -218,4 +311,5 @@ export interface GradebookEntry {
   max_score: number;
   latest_status: string | null;
   latest_submitted_at: string | null;
+  marks: Mark[];
 }

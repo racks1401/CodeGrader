@@ -223,7 +223,6 @@ def seed_database(db: Session) -> None:
         "        if nums[i] + nums[j] == target:\n"
         "            print(i, j)\n"
         "            raise SystemExit(0)\n"
-        "# forgot -1 for no solution\n"
     )
     brackets_pass = (
         "import sys\n"
@@ -301,8 +300,8 @@ def seed_database(db: Session) -> None:
         SubmissionComment(
             submission_id=partial.id,
             author_id=instructor.id,
-            line_number=8,
-            comment_text="Right, the hidden test with no pair expects -1 here. Track whether you printed a match.",
+            line_number=7,
+            comment_text="What gets printed when no pair adds up to the target? One hidden test checks that.",
         )
     )
     db.commit()

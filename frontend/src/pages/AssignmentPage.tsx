@@ -1,610 +1,318 @@
-import { useEffect, useState, type ChangeEvent, type FormEvent } from "react";
+import { MessageSquare } from "lucide-react";
+import { useState } from "react";
 import { api } from "../api";
-import type { Assignment, DryRunOut, Submission, User } from "../types";
+import { AssignmentForm } from "../components/AssignmentForm";
+import { AnalyticsTab, RegradeTab, SimilarityTab } from "../components/ReportTabs";
+import { TestsTab } from "../components/TestsTab";
+import { ConfirmButton, Empty, MarkStrip, Messages, PageHeader, Pending, Prose, Score, Status, Tabs, Tag } from "../components/ui";
+import { Workspace } from "../components/Workspace";
+import { COMPARATORS, formatDateTime, formatNumber, plural, POLICIES } from "../format";
+import { useAction, useApp, useLanguageLabel, useLoad, useTitle } from "../hooks";
+import { Link, navigate } from "../router";
+import type { Assignment, SubmissionSummary } from "../types";
 
-interface AssignmentPageProps {
-  assignmentId: number;
-  user: User;
-  onBack: () => void;
+export function AssignmentPage({ assignmentId, tab = "submissions" }: { assignmentId: number; tab?: string }) {
+  const { user } = useApp();
+  const { data: assignment, error, reload, setData } = useLoad(() => api.getAssignment(assignmentId), [assignmentId]);
+  useTitle(assignment?.title);
+  if (!assignment) return <Pending error={error} retry={reload} />;
+  return (
+    <>
+      <p className="crumbs">
+        <Link href="/">Courses</Link>
+        <Link href={`/courses/${assignment.course_id}`}>{assignment.course_title}</Link>
+      </p>
+      {user.role === "instructor" ? (
+        <Teaching assignment={assignment} tab={tab} reload={reload} onChange={setData} />
+      ) : (
+        <Solving assignment={assignment} />
+      )}
+    </>
+  );
 }
 
-const DEFAULT_SNIPPETS: Record<string, string> = {
-  python: "# Read from stdin and print to stdout\n",
-  node: "// Read from fd 0 (stdin) and console.log to stdout\nconst fs = require('fs');\n",
-  java:
-    "import java.util.*;\n\npublic class Main {\n  public static void main(String[] args) {\n    Scanner sc = new Scanner(System.in);\n  }\n}\n",
-};
+function RuleList({ assignment }: { assignment: Assignment }) {
+  const latePolicy =
+    assignment.late_penalty_per_day_pct > 0
+      ? `${formatNumber(assignment.late_penalty_per_day_pct)}% off per day after ${plural(assignment.grace_minutes, "minute")} of grace`
+      : "No penalty";
+  const facts: [string, string][] = [
+    ...(assignment.due_at ? ([["Due", formatDateTime(assignment.due_at)], ["Late", latePolicy]] as [string, string][]) : []),
+    ...(assignment.hard_cutoff_at ? ([["Closes", formatDateTime(assignment.hard_cutoff_at)]] as [string, string][]) : []),
+    ["Time limit", `${assignment.time_limit_ms / 1000} s per test`],
+    ["Output check", COMPARATORS[assignment.comparator_type]],
+    ["Grade", POLICIES[assignment.grading_policy]],
+  ];
+  return (
+    <dl className="facts">
+      {facts.map(([label, value]) => (
+        <div key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}
 
-export function AssignmentPage({ assignmentId, user, onBack }: AssignmentPageProps) {
-  const [assignment, setAssignment] = useState<Assignment | null>(null);
-  const [submissions, setSubmissions] = useState<Submission[]>([]);
-  const [activeSub, setActiveSub] = useState<Submission | null>(null);
-  const [dryRunResult, setDryRunResult] = useState<DryRunOut | null>(null);
-  const [language, setLanguage] = useState("python");
-  const [sourceCode, setSourceCode] = useState(DEFAULT_SNIPPETS.python);
-  const [submitting, setSubmitting] = useState(false);
-  const [dryRunning, setDryRunning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-
-  // Instructor manual grading & inline comment state
-  const [manualAdj, setManualAdj] = useState<number>(0);
-  const [overrideScore, setOverrideScore] = useState<string>("");
-  const [overrideReason, setOverrideReason] = useState<string>("");
-  const [commentLine, setCommentLine] = useState<number>(1);
-  const [commentText, setCommentText] = useState<string>("");
-
-  function templateForLanguage(a: Assignment, lang: string): string {
-    return a.starter_code?.[lang] || DEFAULT_SNIPPETS[lang] || "";
-  }
-
-  async function loadData() {
-    setError(null);
-    try {
-      const [a, subs] = await Promise.all([
-        api.getAssignment(assignmentId),
-        api.listSubmissions(assignmentId),
-      ]);
-      setAssignment(a);
-      const initialLang = a.allowed_languages[0] || "python";
-      setLanguage(initialLang);
-      setSubmissions(subs);
-      if (subs.length > 0) {
-        setActiveSub(subs[0]);
-        setSourceCode(subs[0].source_code);
-        setLanguage(subs[0].language);
-        syncManualFields(subs[0]);
-      } else {
-        setSourceCode(templateForLanguage(a, initialLang));
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load assignment");
-    }
-  }
-
-  function syncManualFields(sub: Submission) {
-    setManualAdj(sub.manual_adjustment_points);
-    setOverrideScore(sub.override_score !== null ? String(sub.override_score) : "");
-    setOverrideReason(sub.override_reason || "");
-  }
-
-  useEffect(() => {
-    void loadData();
-  }, [assignmentId]);
-
-  function handleLanguageChange(nextLang: string) {
-    setLanguage(nextLang);
-    if (assignment && !activeSub) {
-      setSourceCode(templateForLanguage(assignment, nextLang));
-    }
-  }
-
-  function handleLoadStarter() {
-    if (!assignment) return;
-    setSourceCode(templateForLanguage(assignment, language));
-  }
-
-  function handleFileUpload(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    file.text().then(setSourceCode).catch(() => setError("Failed to read uploaded file"));
-  }
-
-  async function handleDryRun() {
-    setDryRunning(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const res = await api.dryRun(assignmentId, language, sourceCode);
-      setDryRunResult(res);
-      setNotice("Dry-run completed on public test cases (no graded attempt consumed).");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Dry-run failed");
-    } finally {
-      setDryRunning(false);
-    }
-  }
-
-  async function handleSubmit(e: FormEvent) {
-    e.preventDefault();
-    setSubmitting(true);
-    setError(null);
-    setNotice(null);
-    try {
-      const sub = await api.submitSolution(assignmentId, language, sourceCode);
-      setActiveSub(sub);
-      setDryRunResult(null);
-      syncManualFields(sub);
-      setSubmissions((prev) => [sub, ...prev]);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Submission failed");
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  async function handleSaveManualGrade(e: FormEvent) {
-    e.preventDefault();
-    if (!activeSub) return;
-    setError(null);
-    setNotice(null);
-    try {
-      const parsedOverride = overrideScore.trim() === "" ? null : Number(overrideScore);
-      const updated = await api.updateManualGrade(activeSub.id, {
-        manual_adjustment_points: manualAdj,
-        override_score: parsedOverride,
-        clear_override: parsedOverride === null && activeSub.override_score !== null,
-        override_reason: overrideReason,
-      });
-      setActiveSub(updated);
-      setSubmissions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      setNotice("Manual grading adjustments saved.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to save manual grade");
-    }
-  }
-
-  async function handleAddComment(e: FormEvent) {
-    e.preventDefault();
-    if (!activeSub) return;
-    setError(null);
-    try {
-      const added = await api.addSubmissionComment(activeSub.id, commentLine, commentText);
-      const updated = { ...activeSub, comments: [...activeSub.comments, added] };
-      setActiveSub(updated);
-      setSubmissions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-      setCommentText("");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to add inline comment");
-    }
-  }
-
-  async function handleDeleteComment(commentId: number) {
-    if (!activeSub) return;
-    try {
-      await api.deleteSubmissionComment(commentId);
-      const updated = {
-        ...activeSub,
-        comments: activeSub.comments.filter((c) => c.id !== commentId),
-      };
-      setActiveSub(updated);
-      setSubmissions((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete comment");
-    }
-  }
-
-  if (!assignment) {
-    return (
-      <div className="card">
-        <button className="btn btn-secondary btn-sm" onClick={onBack}>
-          ← Back to Courses
-        </button>
-        <p>{error ? error : "Loading assignment..."}</p>
-      </div>
-    );
-  }
-
-  const codeLines = activeSub ? activeSub.source_code.split("\n") : [];
+function Solving({ assignment }: { assignment: Assignment }) {
+  const { data: submissions, error, reload } = useLoad(() => api.listSubmissions(assignment.id), [assignment.id]);
+  const used = submissions?.filter((s) => s.status !== "compile_error").length ?? 0;
+  const attemptsLeft = assignment.max_attempts === null ? null : Math.max(0, assignment.max_attempts - used);
+  const samples = assignment.test_cases.filter((t) => !t.is_hidden);
+  const hiddenCount = assignment.test_cases.length - samples.length;
 
   return (
-    <div>
-      <div className="between" style={{ marginBottom: "1rem" }}>
-        <div className="row">
-          <button className="btn btn-secondary btn-sm" onClick={onBack}>
-            ← Back
-          </button>
-          <h2 style={{ margin: 0 }}>{assignment.title}</h2>
-        </div>
-        <div className="muted">
-          Comparator: <strong>{assignment.comparator_type}</strong>
-          {assignment.comparator_type === "float_tolerance" ? ` (ε=${assignment.float_epsilon})` : ""}
-          {" • "}Time: {assignment.time_limit_ms} ms • Policy: {assignment.grading_policy}
-          {assignment.due_at ? ` • Due: ${new Date(assignment.due_at).toLocaleString()}` : ""}
-        </div>
-      </div>
-
-      {assignment.late_penalty_per_day_pct > 0 && (
-        <div className="alert" style={{ background: "#eff6ff", border: "1px solid #bfdbfe" }}>
-          Late policy: {assignment.grace_minutes}m grace period,{" "}
-          {assignment.late_penalty_per_day_pct}% penalty per late day
-          {assignment.hard_cutoff_at
-            ? ` • Hard cutoff: ${new Date(assignment.hard_cutoff_at).toLocaleString()}`
-            : ""}
-        </div>
-      )}
-
-      {error && <div className="alert alert-error">{error}</div>}
-      {notice && <div className="alert alert-success">{notice}</div>}
-
-      <div className="split-workspace">
-        <div>
-          <div className="card">
-            <h3>Problem Specification</h3>
-            <div style={{ whiteSpace: "pre-wrap" }}>{assignment.description}</div>
-
-            <h4 style={{ marginTop: "1.1rem", marginBottom: "0.4rem" }}>
-              Test Cases ({assignment.test_cases.length})
-            </h4>
-            {assignment.test_cases.map((tc) => (
-              <div key={tc.id} className="test-item">
-                <div className="between">
-                  <strong>{tc.name}</strong>
-                  <span className={`badge ${tc.is_hidden ? "badge-partial" : "badge-info"}`}>
-                    {tc.is_hidden ? "Hidden" : "Public"} • {tc.points} pts
-                  </span>
+    <>
+      <PageHeader
+        title={assignment.title}
+        meta={
+          <>
+            <span>{plural(Number(formatNumber(assignment.max_score)), "point")}</span>
+            {attemptsLeft !== null && <span>{plural(attemptsLeft, "attempt")} left</span>}
+          </>
+        }
+      />
+      <div className="solve">
+        <div className="stack">
+          <section className="panel pad">
+            <Prose text={assignment.description} />
+            <RuleList assignment={assignment} />
+          </section>
+          <section className="panel pad">
+            <h2>Examples</h2>
+            {samples.map((t) => (
+              <div key={t.id} className="example">
+                <h3>{t.name}</h3>
+                <div className="pair">
+                  <div className="output">
+                    <span className="label">Input</span>
+                    <pre>{t.stdin_text}</pre>
+                  </div>
+                  <div className="output">
+                    <span className="label">Expected</span>
+                    <pre>{t.expected_stdout}</pre>
+                  </div>
                 </div>
-                {!tc.is_hidden || user.role === "instructor" ? (
-                  <div className="grid-2" style={{ marginTop: "0.5rem" }}>
-                    <div>
-                      <span className="muted">stdin</span>
-                      <pre className="mono-box">{tc.stdin_text || "(empty)"}</pre>
-                    </div>
-                    <div>
-                      <span className="muted">expected stdout</span>
-                      <pre className="mono-box">{tc.expected_stdout || "(empty)"}</pre>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="muted" style={{ marginTop: "0.35rem" }}>
-                    Hidden test case — inputs and expected output are masked.
-                  </div>
-                )}
               </div>
             ))}
-          </div>
-
-          <div className="card">
-            <h3>Submission History ({submissions.length})</h3>
-            {submissions.length === 0 ? (
-              <p className="muted">No submissions yet.</p>
-            ) : (
-              <table>
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    {user.role === "instructor" && <th>Student</th>}
-                    <th>Lang</th>
-                    <th>Status</th>
-                    <th>Score</th>
-                    <th>Submitted</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {submissions.map((s) => (
-                    <tr
-                      key={s.id}
-                      style={{
-                        cursor: "pointer",
-                        background: activeSub?.id === s.id ? "#eff6ff" : undefined,
-                      }}
-                      onClick={() => {
-                        setActiveSub(s);
-                        syncManualFields(s);
-                      }}
-                    >
-                      <td>#{s.id}</td>
-                      {user.role === "instructor" && <td>{s.student_name}</td>}
-                      <td>{s.language}</td>
-                      <td>
-                        <span className={`badge badge-${s.status}`}>{s.status}</span>
-                        {s.is_late && (
-                          <span className="badge badge-partial" style={{ marginLeft: "0.3rem" }}>
-                            -{s.late_penalty_pct}%
-                          </span>
-                        )}
-                      </td>
-                      <td>
-                        {s.total_score} / {s.max_score}
-                      </td>
-                      <td className="muted">{new Date(s.submitted_at).toLocaleString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            {hiddenCount > 0 && (
+              <p className="help">
+                {plural(hiddenCount, "hidden test")} also {hiddenCount === 1 ? "runs" : "run"} when you submit
+              </p>
             )}
-          </div>
+          </section>
+          <section>
+            <h2>Your attempts</h2>
+            {!submissions ? (
+              <Pending error={error} retry={reload} />
+            ) : submissions.length === 0 ? (
+              <p className="help">None yet</p>
+            ) : (
+              <SubmissionRows submissions={submissions} />
+            )}
+          </section>
         </div>
+        <Workspace assignment={assignment} attemptsLeft={attemptsLeft} onSubmitted={reload} />
+      </div>
+    </>
+  );
+}
 
-        <div>
-          <div className="card">
-            <form onSubmit={handleSubmit}>
-              <div className="between" style={{ marginBottom: "0.75rem" }}>
-                <h3 style={{ margin: 0 }}>Code Editor</h3>
-                <div className="row">
-                  <select value={language} onChange={(e) => handleLanguageChange(e.target.value)}>
-                    {assignment.allowed_languages.map((lang) => (
-                      <option key={lang} value={lang}>
-                        {lang}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={handleLoadStarter}
-                  >
-                    Load Starter
-                  </button>
-                  <label className="btn btn-secondary btn-sm" style={{ cursor: "pointer" }}>
-                    Upload
-                    <input
-                      type="file"
-                      accept=".py,.js,.java,.txt"
-                      onChange={handleFileUpload}
-                      hidden
-                    />
-                  </label>
-                </div>
-              </div>
-
-              <div className="field">
-                <textarea
-                  className="code-editor"
-                  value={sourceCode}
-                  onChange={(e) => setSourceCode(e.target.value)}
-                  spellCheck={false}
-                  required
-                />
-              </div>
-
-              <div className="between">
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  onClick={handleDryRun}
-                  disabled={dryRunning || submitting}
-                >
-                  {dryRunning ? "Running Public..." : "Test Public Cases"}
-                </button>
-                <button className="btn" type="submit" disabled={submitting || dryRunning}>
-                  {submitting ? "Grading..." : "Submit Solution"}
-                </button>
-              </div>
-            </form>
-          </div>
-
-          {dryRunResult && (
-            <div className="card" style={{ borderColor: "#93c5fd" }}>
-              <div className="between">
-                <h3 style={{ margin: 0 }}>Public Dry-Run Preview ({dryRunResult.language})</h3>
-                <div className="row">
-                  <span className={`badge badge-${dryRunResult.status}`}>{dryRunResult.status}</span>
-                  <strong>
-                    {dryRunResult.public_score} / {dryRunResult.public_max_score} public pts
-                  </strong>
-                </div>
-              </div>
-              {dryRunResult.compile_error_excerpt && (
-                <pre className="mono-box" style={{ color: "var(--danger)" }}>
-                  {dryRunResult.compile_error_excerpt}
-                </pre>
-              )}
-              {dryRunResult.results.map((r) => (
-                <div key={r.id} className="test-item">
-                  <div className="between">
-                    <strong>{r.test_case_name}</strong>
-                    <div className="row">
-                      <span className="muted">{r.duration_ms} ms</span>
-                      <span className={`badge badge-${r.status}`}>{r.status}</span>
-                    </div>
-                  </div>
-                  <div className="grid-2" style={{ marginTop: "0.45rem" }}>
-                    <div>
-                      <span className="muted">Expected</span>
-                      <pre className="mono-box">{r.expected_stdout ?? "(empty)"}</pre>
-                    </div>
-                    <div>
-                      <span className="muted">Actual</span>
-                      <pre className="mono-box">{r.actual_stdout ?? "(empty)"}</pre>
-                    </div>
-                  </div>
-                  {r.stderr_excerpt && (
-                    <pre className="mono-box" style={{ color: "var(--danger)", marginTop: "0.4rem" }}>
-                      {r.stderr_excerpt}
-                    </pre>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-
-          {activeSub && (
-            <div className="card">
-              <div className="between">
-                <h3 style={{ margin: 0 }}>
-                  Submission #{activeSub.id} ({activeSub.language})
-                </h3>
-                <div className="row">
-                  <span className={`badge badge-${activeSub.status}`}>{activeSub.status}</span>
-                  <strong>
-                    {activeSub.total_score} / {activeSub.max_score} pts
-                  </strong>
-                </div>
-              </div>
-
-              <div className="muted" style={{ marginTop: "0.4rem" }}>
-                Raw: <strong>{activeSub.raw_score}</strong> • Late Penalty:{" "}
-                <strong>
-                  {activeSub.late_penalty_pct}%{activeSub.is_late ? ` (${activeSub.late_days}d late)` : ""}
-                </strong>{" "}
-                • After Penalty: <strong>{activeSub.final_score}</strong>
-                {activeSub.manual_adjustment_points !== 0 &&
-                  ` • Manual Adj: ${activeSub.manual_adjustment_points > 0 ? "+" : ""}${activeSub.manual_adjustment_points}`}
-                {activeSub.override_score !== null &&
-                  ` • Override: ${activeSub.override_score} (${activeSub.override_reason})`}
-              </div>
-
-              {activeSub.compile_error_excerpt && (
-                <pre className="mono-box" style={{ borderColor: "#fecaca", color: "var(--danger)" }}>
-                  {activeSub.compile_error_excerpt}
-                </pre>
-              )}
-
-              {activeSub.results.map((r) => (
-                <div key={r.id} className="test-item">
-                  <div className="between">
-                    <strong>
-                      {r.test_case_name} {r.is_hidden ? "(Hidden)" : "(Public)"}
-                    </strong>
-                    <div className="row">
-                      {r.output_truncated && (
-                        <span className="badge badge-partial">Output Truncated</span>
-                      )}
-                      <span className="muted">{r.duration_ms} ms</span>
-                      <span>
-                        {r.points_awarded} / {r.max_points} pts
-                      </span>
-                      <span className={`badge badge-${r.status}`}>{r.status}</span>
-                    </div>
-                  </div>
-
-                  {r.is_hidden && user.role !== "instructor" ? (
-                    <div className="muted" style={{ marginTop: "0.35rem" }}>
-                      Hidden test details are masked.
-                    </div>
-                  ) : (
-                    <>
-                      <div className="grid-2" style={{ marginTop: "0.5rem" }}>
-                        <div>
-                          <span className="muted">Expected stdout</span>
-                          <pre className="mono-box">{r.expected_stdout ?? "(empty)"}</pre>
-                        </div>
-                        <div>
-                          <span className="muted">Actual stdout</span>
-                          <pre className="mono-box">{r.actual_stdout ?? "(empty)"}</pre>
-                        </div>
-                      </div>
-                      {r.stderr_excerpt && (
-                        <div style={{ marginTop: "0.45rem" }}>
-                          <span className="muted">stderr</span>
-                          <pre className="mono-box" style={{ color: "var(--danger)" }}>
-                            {r.stderr_excerpt}
-                          </pre>
-                        </div>
-                      )}
-                    </>
-                  )}
-                </div>
-              ))}
-
-              {/* Inline code view & feedback comments */}
-              <div style={{ marginTop: "1rem", borderTop: "1px solid var(--border)", paddingTop: "0.85rem" }}>
-                <h4>Submitted Source & Inline Feedback ({activeSub.comments.length})</h4>
-                <div className="mono-box" style={{ maxHeight: "260px", overflowY: "auto", fontFamily: "var(--mono)", fontSize: "0.8rem", background: "#f8fafc", border: "1px solid var(--border)", borderRadius: "6px", padding: "0.5rem" }}>
-                  {codeLines.map((line, i) => {
-                    const lineNo = i + 1;
-                    const lineComments = activeSub.comments.filter((c) => c.line_number === lineNo);
-                    return (
-                      <div key={lineNo}>
-                        <div style={{ display: "flex", gap: "0.75rem" }}>
-                          <span style={{ color: "#94a3b8", minWidth: "28px", textAlign: "right", userSelect: "none" }}>
-                            {lineNo}
-                          </span>
-                          <span style={{ whiteSpace: "pre-wrap" }}>{line || " "}</span>
-                        </div>
-                        {lineComments.map((c) => (
-                          <div
-                            key={c.id}
-                            style={{
-                              margin: "0.2rem 0 0.35rem 2.2rem",
-                              padding: "0.35rem 0.6rem",
-                              background: "#fef3c7",
-                              borderLeft: "3px solid #d97706",
-                              borderRadius: "4px",
-                              display: "flex",
-                              justifyContent: "space-between",
-                              alignItems: "center",
-                            }}
-                          >
-                            <span>
-                              <strong>{c.author_name}:</strong> {c.comment_text}
-                            </span>
-                            {user.role === "instructor" && (
-                              <button
-                                type="button"
-                                className="btn btn-danger btn-sm"
-                                onClick={() => handleDeleteComment(c.id)}
-                              >
-                                ×
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    );
-                  })}
-                </div>
-
-                {user.role === "instructor" && (
-                  <div style={{ marginTop: "0.9rem" }} className="grid-2">
-                    <form onSubmit={handleSaveManualGrade} className="test-item">
-                      <strong>Manual Rubric & Score Override</strong>
-                      <div className="field" style={{ marginTop: "0.5rem" }}>
-                        <label>Code-Quality Adjustment Points</label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          value={manualAdj}
-                          onChange={(e) => setManualAdj(Number(e.target.value))}
-                        />
-                      </div>
-                      <div className="field">
-                        <label>Override Score (optional)</label>
-                        <input
-                          type="number"
-                          step="0.5"
-                          placeholder="Leave blank to use computed score"
-                          value={overrideScore}
-                          onChange={(e) => setOverrideScore(e.target.value)}
-                        />
-                      </div>
-                      <div className="field">
-                        <label>Audit Reason (required for override)</label>
-                        <input
-                          value={overrideReason}
-                          onChange={(e) => setOverrideReason(e.target.value)}
-                          placeholder="e.g. Partial credit for algorithm"
-                        />
-                      </div>
-                      <button type="submit" className="btn btn-sm">
-                        Save Adjustment
-                      </button>
-                    </form>
-
-                    <form onSubmit={handleAddComment} className="test-item">
-                      <strong>Add Inline Feedback Comment</strong>
-                      <div className="field" style={{ marginTop: "0.5rem" }}>
-                        <label>Line Number</label>
-                        <input
-                          type="number"
-                          min={1}
-                          max={Math.max(codeLines.length, 1)}
-                          value={commentLine}
-                          onChange={(e) => setCommentLine(Number(e.target.value))}
-                          required
-                        />
-                      </div>
-                      <div className="field">
-                        <label>Comment</label>
-                        <textarea
-                          rows={2}
-                          value={commentText}
-                          onChange={(e) => setCommentText(e.target.value)}
-                          placeholder="Feedback on this line..."
-                          required
-                        />
-                      </div>
-                      <button type="submit" className="btn btn-sm">
-                        Attach Comment
-                      </button>
-                    </form>
-                  </div>
+function SubmissionRows({ submissions, showStudent = false }: { submissions: SubmissionSummary[]; showStudent?: boolean }) {
+  const languageLabel = useLanguageLabel();
+  return (
+    <ul className="rows panel">
+      {submissions.map((s) => (
+        <li key={s.id}>
+          <Link href={`/submissions/${s.id}`} className="row-link">
+            <span className="grow">
+              <span className="row-title">{showStudent ? s.student_name : formatDateTime(s.submitted_at)}</span>
+              <span className="meta">
+                {showStudent && <span>{formatDateTime(s.submitted_at)}</span>}
+                <span>{languageLabel(s.language)}</span>
+                {s.is_late && <span>{plural(s.late_days, "day")} late</span>}
+                {s.has_override && <span>Score set by hand</span>}
+                {s.comment_count > 0 && (
+                  <span className="with-icon">
+                    <MessageSquare size={14} strokeWidth={1.5} aria-hidden />
+                    {plural(s.comment_count, "comment")}
+                  </span>
                 )}
-              </div>
-            </div>
-          )}
+              </span>
+            </span>
+            {s.marks.length > 0 ? <MarkStrip marks={s.marks} /> : <Status status={s.status} />}
+            <Score value={s.total_score} max={s.max_score} />
+          </Link>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+const TEACHING_TABS: [string, string][] = [
+  ["submissions", "Submissions"],
+  ["tests", "Tests"],
+  ["try", "Try it"],
+  ["analytics", "Analytics"],
+  ["similarity", "Similarity"],
+  ["regrade", "Re-grade"],
+  ["settings", "Settings"],
+];
+
+interface TeachingProps {
+  assignment: Assignment;
+  tab: string;
+  reload: () => Promise<void>;
+  onChange: (assignment: Assignment) => void;
+}
+
+function Teaching({ assignment, tab, reload, onChange }: TeachingProps) {
+  const action = useAction();
+  const base = `/assignments/${assignment.id}`;
+  const noTests = assignment.test_cases.length === 0;
+
+  function setPublished(is_published: boolean) {
+    void action.run("publish", async () => onChange(await api.updateAssignment(assignment.id, { is_published })));
+  }
+
+  return (
+    <>
+      <PageHeader
+        title={assignment.title}
+        meta={
+          <>
+            <span>{assignment.is_published ? "Published" : "Draft, students cannot see it"}</span>
+            <span>{plural(assignment.test_cases.length, "test")}</span>
+            <span>{plural(Number(formatNumber(assignment.max_score)), "point")}</span>
+            {assignment.due_at && <span>Due {formatDateTime(assignment.due_at)}</span>}
+          </>
+        }
+      >
+        {assignment.is_published ? (
+          <button type="button" className="btn" disabled={action.busy !== null} onClick={() => setPublished(false)}>
+            Unpublish
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn primary"
+            disabled={action.busy !== null || noTests}
+            title={noTests ? "Add a test first" : undefined}
+            onClick={() => setPublished(true)}
+          >
+            Publish
+          </button>
+        )}
+      </PageHeader>
+      <Messages error={action.error} />
+      {assignment.stale_submission_count > 0 && tab !== "regrade" && (
+        <div className="message warn between">
+          <span>
+            {plural(assignment.stale_submission_count, "submission was", "submissions were")} graded before the last change to the tests or rules
+          </span>
+          <Link href={`${base}/regrade`} className="btn small">
+            Re-grade
+          </Link>
         </div>
+      )}
+      <Tabs base={base} current={tab} items={TEACHING_TABS} />
+      {tab === "tests" ? (
+        <TestsTab assignment={assignment} reload={reload} />
+      ) : tab === "try" ? (
+        <div className="form-page wide">
+          {noTests ? <Empty title="Add a test first" /> : <Workspace assignment={assignment} attemptsLeft={null} />}
+        </div>
+      ) : tab === "analytics" ? (
+        <AnalyticsTab assignment={assignment} />
+      ) : tab === "similarity" ? (
+        <SimilarityTab assignment={assignment} />
+      ) : tab === "regrade" ? (
+        <RegradeTab assignment={assignment} reload={reload} />
+      ) : tab === "settings" ? (
+        <SettingsTab assignment={assignment} onChange={onChange} />
+      ) : (
+        <AllSubmissions assignment={assignment} />
+      )}
+    </>
+  );
+}
+
+function AllSubmissions({ assignment }: { assignment: Assignment }) {
+  const { data, error, reload } = useLoad(() => api.listSubmissions(assignment.id), [assignment.id]);
+  const [query, setQuery] = useState("");
+  const [status, setStatus] = useState("");
+  const [latestOnly, setLatestOnly] = useState(true);
+  if (!data) return <Pending error={error} retry={reload} />;
+  if (data.length === 0) return <Empty title="No submissions yet" />;
+
+  const seen = new Set<number>();
+  const newest = data.filter((s) => !seen.has(s.student_id) && seen.add(s.student_id));
+  const needle = query.trim().toLowerCase();
+  const visible = (latestOnly ? newest : data).filter(
+    (s) => (!status || s.status === status) && `${s.student_name} ${s.student_email}`.toLowerCase().includes(needle)
+  );
+
+  return (
+    <>
+      <div className="toolbar">
+        <div className="actions">
+          <input type="search" placeholder="Search" aria-label="Search students" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <select aria-label="Result" value={status} onChange={(e) => setStatus(e.target.value)}>
+            <option value="">Any result</option>
+            <option value="passed">Passed</option>
+            <option value="partial">Partly passed</option>
+            <option value="failed">Failed</option>
+            <option value="runtime_error">Crashed</option>
+            <option value="timeout">Timed out</option>
+            <option value="compile_error">Did not compile</option>
+          </select>
+          <label className="check">
+            <input type="checkbox" checked={latestOnly} onChange={(e) => setLatestOnly(e.target.checked)} />
+            Latest per student
+          </label>
+        </div>
+        <span className="muted">
+          {visible.length} of {plural(data.length, "submission")}
+        </span>
+      </div>
+      {visible.length === 0 ? <Empty title="Nothing matches these filters" /> : <SubmissionRows submissions={visible} showStudent />}
+    </>
+  );
+}
+
+function SettingsTab({ assignment, onChange }: { assignment: Assignment; onChange: (assignment: Assignment) => void }) {
+  const action = useAction();
+  return (
+    <div className="form-page">
+      <AssignmentForm
+        initial={assignment}
+        submitLabel="Save settings"
+        busy={action.busy !== null}
+        onSave={(settings) =>
+          action.run("save", async () => {
+            onChange(await api.updateAssignment(assignment.id, settings));
+            return "Settings saved";
+          })
+        }
+      />
+      <Messages error={action.error} notice={action.notice} />
+      <div className="panel pad between">
+        <p>
+          Delete this assignment and its submissions {assignment.is_published && <Tag>Published</Tag>}
+        </p>
+        <ConfirmButton
+          label="Delete assignment"
+          title={`Delete ${assignment.title}?`}
+          body="Its tests, submissions and grades are deleted. This cannot be undone."
+          action="Delete assignment"
+          onConfirm={() =>
+            action.run("delete", async () => {
+              await api.deleteAssignment(assignment.id);
+              navigate(`/courses/${assignment.course_id}`, { replace: true });
+            })
+          }
+        />
       </div>
     </div>
   );
