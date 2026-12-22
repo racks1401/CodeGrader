@@ -2,7 +2,7 @@ import { LogOut, Moon, Sun, UserRound } from "lucide-react";
 import { useEffect, useState } from "react";
 import { api } from "./api";
 import { Empty, Pending } from "./components/ui";
-import { AppContext, useLoad } from "./hooks";
+import { AppContext, useLoad, useTitle } from "./hooks";
 import { AccountPage } from "./pages/AccountPage";
 import { AssignmentPage } from "./pages/AssignmentPage";
 import { ComparePage } from "./pages/ComparePage";
@@ -47,6 +47,11 @@ function Page({ path }: { path: string }) {
     if (section === "assignments") return <AssignmentPage key={id} assignmentId={number} tab={tab} />;
     if (section === "submissions") return <SubmissionPage submissionId={number} />;
   }
+  return <NotFound />;
+}
+
+function NotFound() {
+  useTitle("Page not found");
   return (
     <Empty title="Page not found">
       <Link href="/">Go to your courses</Link>

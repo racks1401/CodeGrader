@@ -118,6 +118,14 @@ def give_to_sandbox_user(path: Path) -> None:
         shutil.chown(path, user=settings.sandbox_user)
 
 
+def lock_for_sandbox_user(workdir: Path) -> None:
+    """After compiling, let student code read the work folder but not change it between tests."""
+    if settings.sandbox_user and os.name == "posix":
+        for path in (workdir, *workdir.iterdir()):
+            os.chown(path, os.getuid(), os.getgid(), follow_symlinks=False)
+        workdir.chmod(0o755)
+
+
 def _feed_stdin(proc: subprocess.Popen, payload: bytes) -> None:
     try:
         proc.stdin.write(payload)
@@ -310,6 +318,7 @@ class LanguageRunner(ABC):
             timeout_ms=timeout_ms,
             apply_memory_rlimit=False,
         )
+        lock_for_sandbox_user(workdir)
         if result.status == "ok":
             return CompileResult(success=True, duration_ms=result.duration_ms, entrypoint_path=entrypoint)
         if result.status == "timeout":

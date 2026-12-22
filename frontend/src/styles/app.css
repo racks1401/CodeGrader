@@ -193,6 +193,7 @@ kbd,
   gap: 24px;
   margin-bottom: 24px;
   overflow-x: auto;
+  scrollbar-width: none;
   border-bottom: 1px solid var(--line);
 }
 
@@ -231,6 +232,7 @@ kbd,
 
 .stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
 }
@@ -252,12 +254,14 @@ kbd,
 
 .workspace {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   min-width: 0;
 }
 
 .form-page {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   max-width: 760px;
 }
@@ -319,8 +323,8 @@ form.form-page {
   margin-bottom: 12px;
 }
 
-.between > h2:not(.pad),
-.between > div > h2 {
+.panel .between > h2:not(.pad),
+.panel .between > div > h2:not(.pad) {
   margin-bottom: 0;
 }
 
@@ -1424,6 +1428,10 @@ form.comment {
   .row-link > .grow,
   .row > .grow {
     flex-basis: calc(100% - 40px);
+  }
+
+  .row-link > .score {
+    margin-left: auto;
   }
 
   .course-code {
