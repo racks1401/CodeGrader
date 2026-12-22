@@ -138,14 +138,26 @@ def _feed_stdin(proc: subprocess.Popen, payload: bytes) -> None:
             pass
 
 
+def _read_peak_kb(pid: int) -> int:
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as status:
+            return next((int(line.split()[1]) for line in status if line.startswith("VmHWM:")), 0)
+    except (OSError, ValueError):
+        return 0
+
+
 def _wait_posix(proc: subprocess.Popen, deadline: float) -> tuple[bool, int]:
-    """Reap with wait4 so peak memory belongs to this process and not to earlier ones."""
     timed_out = False
+    server_peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    sampled_peak = 0
     while True:
+        sampled_peak = max(sampled_peak, _read_peak_kb(proc.pid))
         pid, wait_status, usage = os.wait4(proc.pid, os.WNOHANG)
         if pid:
             proc.returncode = os.waitstatus_to_exitcode(wait_status)
-            return timed_out, int(usage.ru_maxrss)
+            # Linux starts ru_maxrss at the server's own peak, so it only counts once it is higher.
+            exact = usage.ru_maxrss > server_peak
+            return timed_out, int(usage.ru_maxrss) if exact else sampled_peak
         if not timed_out and time.perf_counter() >= deadline:
             timed_out = True
             _kill_group(proc.pid)
