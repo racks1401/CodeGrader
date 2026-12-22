@@ -9,19 +9,20 @@ from app.config import settings
 def _build_engine(database_url: str) -> Engine:
     connect_args = {}
     if database_url.startswith("sqlite"):
-        connect_args["check_same_thread"] = False
-    eng = create_engine(database_url, connect_args=connect_args, future=True)
+        connect_args = {"check_same_thread": False, "timeout": 30}
+    eng = create_engine(database_url, connect_args=connect_args, pool_size=20, max_overflow=40)
     if database_url.startswith("sqlite"):
         @event.listens_for(eng, "connect")
         def _set_sqlite_pragma(dbapi_connection, _connection_record):
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA journal_mode=WAL")
             cursor.close()
     return eng
 
 
 engine = _build_engine(settings.database_url)
-SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, future=True)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False)
 
 
 class Base(DeclarativeBase):
@@ -29,11 +30,12 @@ class Base(DeclarativeBase):
 
 
 def ensure_schema_migrations(target_engine: Engine) -> None:
-    """Add V2 columns cleanly to existing SQLite tables if created under V1."""
+    """Create missing tables and add columns that older databases lack."""
     Base.metadata.create_all(bind=target_engine)
     inspector = inspect(target_engine)
 
     migrations: dict[str, list[tuple[str, str]]] = {
+        "courses": [("join_code", "VARCHAR(12)")],
         "assignments": [
             ("comparator_type", "VARCHAR(40) NOT NULL DEFAULT 'whitespace_normalized'"),
             ("float_epsilon", "FLOAT NOT NULL DEFAULT 1e-6"),
@@ -42,6 +44,8 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
             ("hard_cutoff_at", "DATETIME"),
             ("grading_policy", "VARCHAR(20) NOT NULL DEFAULT 'best'"),
             ("starter_code_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("max_attempts", "INTEGER"),
+            ("grading_changed_at", "DATETIME"),
         ],
         "submissions": [
             ("raw_score", "FLOAT NOT NULL DEFAULT 0.0"),
@@ -52,6 +56,7 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
             ("manual_adjustment_points", "FLOAT NOT NULL DEFAULT 0.0"),
             ("override_score", "FLOAT"),
             ("override_reason", "TEXT NOT NULL DEFAULT ''"),
+            ("graded_at", "DATETIME"),
         ],
         "submission_results": [
             ("output_truncated", "BOOLEAN NOT NULL DEFAULT 0"),
@@ -67,6 +72,10 @@ def ensure_schema_migrations(target_engine: Engine) -> None:
             for col_name, col_def in cols:
                 if col_name not in existing:
                     conn.execute(text(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_def}"))
+            if table_name == "submissions" and "final_score" not in existing:
+                conn.execute(text("UPDATE submissions SET raw_score = total_score, final_score = total_score"))
+            if table_name == "submissions" and "graded_at" not in existing:
+                conn.execute(text("UPDATE submissions SET graded_at = submitted_at"))
 
 
 def get_db() -> Generator[Session, None, None]:

@@ -1,19 +1,64 @@
-from datetime import datetime
-from typing import Literal
+from datetime import datetime, timezone
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field, model_validator
+
+from app.runner.registry import canonical_language, is_supported
+
+
+def _strip(value: object) -> object:
+    return value.strip() if isinstance(value, str) else value
+
+
+def _check_languages(values: list[str]) -> list[str]:
+    unknown = [v for v in values if not is_supported(v)]
+    if unknown:
+        raise ValueError(f"Unsupported language: {', '.join(unknown)}")
+    return list(dict.fromkeys(canonical_language(v) for v in values))
+
+
+def _check_starter_code(value: dict[str, str]) -> dict[str, str]:
+    unknown = [k for k in value if not is_supported(k)]
+    if unknown:
+        raise ValueError(f"Unsupported language: {', '.join(unknown)}")
+    return {canonical_language(k): v for k, v in value.items()}
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+Trimmed = BeforeValidator(_strip)
+Name = Annotated[str, Trimmed, Field(min_length=1, max_length=120)]
+Title = Annotated[str, Trimmed, Field(min_length=2, max_length=200)]
+Email = Annotated[
+    str, Trimmed, Field(max_length=255, pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$"), AfterValidator(str.lower)
+]
+Password = Annotated[str, Field(min_length=8, max_length=128)]
+Languages = Annotated[list[str], Field(min_length=1), AfterValidator(_check_languages)]
+StarterCode = Annotated[dict[str, str], AfterValidator(_check_starter_code)]
+UtcDatetime = Annotated[datetime, AfterValidator(_as_utc)]
+Points = Annotated[float, Field(ge=0.0, le=10000.0, allow_inf_nan=False)]
+ComparatorType = Literal["exact", "whitespace_normalized", "unordered_lines", "float_tolerance"]
+GradingPolicyType = Literal["best", "latest"]
 
 
 class LoginRequest(BaseModel):
     email: str
-    password: str
+    password: str = Field(max_length=128)
 
 
 class RegisterRequest(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
-    email: str = Field(min_length=3, max_length=255)
-    password: str = Field(min_length=4, max_length=128)
+    name: Name
+    email: Email
+    password: Password
     role: Literal["instructor", "student"] = "student"
+    instructor_code: str = ""
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(max_length=128)
+    new_password: Password
 
 
 class UserOut(BaseModel):
@@ -32,14 +77,32 @@ class TokenResponse(BaseModel):
     user: UserOut
 
 
+class LanguageOut(BaseModel):
+    id: str
+    label: str
+    available: bool
+
+
+class MetaOut(BaseModel):
+    languages: list[LanguageOut]
+    demo_accounts: bool
+    instructor_code_required: bool
+
+
 class CourseCreate(BaseModel):
-    code: str = Field(min_length=2, max_length=40)
-    title: str = Field(min_length=2, max_length=200)
+    code: Annotated[str, Trimmed, Field(min_length=2, max_length=40), AfterValidator(str.upper)]
+    title: Title
+
+
+class CourseUpdate(BaseModel):
+    title: Title
+
+
+class CourseJoin(BaseModel):
+    join_code: Annotated[str, Trimmed, Field(min_length=4, max_length=12), AfterValidator(str.upper)]
 
 
 class CourseOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
     id: int
     code: str
     title: str
@@ -47,11 +110,16 @@ class CourseOut(BaseModel):
     instructor_name: str | None = None
     student_count: int = 0
     assignment_count: int = 0
+    join_code: str | None = None
     created_at: datetime
 
 
 class EnrollRequest(BaseModel):
     email: str
+
+
+class BulkEnrollRequest(BaseModel):
+    emails: list[str] = Field(min_length=1, max_length=500)
 
 
 class EnrollmentOut(BaseModel):
@@ -63,21 +131,27 @@ class EnrollmentOut(BaseModel):
     created_at: datetime
 
 
+class BulkEnrollOut(BaseModel):
+    enrolled: list[EnrollmentOut]
+    already_enrolled: list[str]
+    not_found: list[str]
+
+
 class TestCaseCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
+    name: Name
     stdin_text: str = ""
     expected_stdout: str = ""
     is_hidden: bool = False
-    points: float = Field(default=10.0, ge=0.0)
-    order_index: int = Field(default=0, ge=0)
+    points: Points = 10.0
+    order_index: int | None = Field(default=None, ge=0)
 
 
 class TestCaseUpdate(BaseModel):
-    name: str | None = None
+    name: Name | None = None
     stdin_text: str | None = None
     expected_stdout: str | None = None
     is_hidden: bool | None = None
-    points: float | None = Field(default=None, ge=0.0)
+    points: Points | None = None
     order_index: int | None = Field(default=None, ge=0)
 
 
@@ -92,48 +166,58 @@ class TestCaseOut(BaseModel):
     order_index: int
 
 
-ComparatorType = Literal["exact", "whitespace_normalized", "unordered_lines", "float_tolerance"]
-GradingPolicyType = Literal["best", "latest"]
-
-
 class AssignmentCreate(BaseModel):
-    title: str = Field(min_length=2, max_length=200)
-    description: str = Field(min_length=1)
-    allowed_languages: list[str] = Field(default_factory=lambda: ["python"])
+    title: Title
+    description: Annotated[str, Trimmed, Field(min_length=1)]
+    allowed_languages: Languages = ["python"]
     time_limit_ms: int = Field(default=2000, ge=100, le=30000)
-    max_score: float = Field(default=100.0, gt=0.0)
-    due_at: datetime | None = None
+    max_score: float = Field(default=100.0, gt=0.0, allow_inf_nan=False)
+    due_at: UtcDatetime | None = None
     is_published: bool = True
     comparator_type: ComparatorType = "whitespace_normalized"
-    float_epsilon: float = Field(default=1e-6, ge=0.0)
-    grace_minutes: int = Field(default=0, ge=0)
+    float_epsilon: float = Field(default=1e-6, ge=0.0, allow_inf_nan=False)
+    grace_minutes: int = Field(default=0, ge=0, le=100000)
     late_penalty_per_day_pct: float = Field(default=0.0, ge=0.0, le=100.0)
-    hard_cutoff_at: datetime | None = None
+    hard_cutoff_at: UtcDatetime | None = None
     grading_policy: GradingPolicyType = "best"
-    starter_code: dict[str, str] = Field(default_factory=dict)
+    starter_code: StarterCode = Field(default_factory=dict)
+    max_attempts: int | None = Field(default=None, ge=1, le=1000)
     test_cases: list[TestCaseCreate] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _cutoff_after_due(self):
+        check_cutoff(self.due_at, self.hard_cutoff_at)
+        return self
 
 
 class AssignmentUpdate(BaseModel):
-    title: str | None = None
-    description: str | None = None
-    allowed_languages: list[str] | None = None
+    title: Title | None = None
+    description: Annotated[str, Trimmed, Field(min_length=1)] | None = None
+    allowed_languages: Languages | None = None
     time_limit_ms: int | None = Field(default=None, ge=100, le=30000)
-    max_score: float | None = Field(default=None, gt=0.0)
-    due_at: datetime | None = None
+    max_score: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    due_at: UtcDatetime | None = None
     is_published: bool | None = None
     comparator_type: ComparatorType | None = None
-    float_epsilon: float | None = Field(default=None, ge=0.0)
-    grace_minutes: int | None = Field(default=None, ge=0)
+    float_epsilon: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    grace_minutes: int | None = Field(default=None, ge=0, le=100000)
     late_penalty_per_day_pct: float | None = Field(default=None, ge=0.0, le=100.0)
-    hard_cutoff_at: datetime | None = None
+    hard_cutoff_at: UtcDatetime | None = None
     grading_policy: GradingPolicyType | None = None
-    starter_code: dict[str, str] | None = None
+    starter_code: StarterCode | None = None
+    max_attempts: int | None = Field(default=None, ge=1, le=1000)
+
+
+def check_cutoff(due_at: datetime | None, hard_cutoff_at: datetime | None) -> None:
+    if due_at and hard_cutoff_at and hard_cutoff_at < due_at:
+        raise ValueError("Hard cutoff must be on or after the due date")
 
 
 class AssignmentOut(BaseModel):
     id: int
     course_id: int
+    course_code: str
+    course_title: str
     title: str
     description: str
     allowed_languages: list[str]
@@ -149,6 +233,8 @@ class AssignmentOut(BaseModel):
     hard_cutoff_at: datetime | None
     grading_policy: str
     starter_code: dict[str, str] = Field(default_factory=dict)
+    max_attempts: int | None = None
+    stale_submission_count: int = 0
     test_cases: list[TestCaseOut] = Field(default_factory=list)
 
 
@@ -157,9 +243,23 @@ class SubmissionCreate(BaseModel):
     source_code: str = Field(min_length=1)
 
 
+class CustomRunRequest(SubmissionCreate):
+    stdin_text: str = ""
+
+
+class CustomRunOut(BaseModel):
+    status: str
+    compile_error_excerpt: str = ""
+    stdout: str = ""
+    stderr: str = ""
+    duration_ms: int = 0
+    peak_memory_kb: int = 0
+    output_truncated: bool = False
+
+
 class SubmissionCommentCreate(BaseModel):
     line_number: int = Field(ge=1)
-    comment_text: str = Field(min_length=1, max_length=2000)
+    comment_text: Annotated[str, Trimmed, Field(min_length=1, max_length=2000)]
 
 
 class SubmissionCommentOut(BaseModel):
@@ -173,10 +273,16 @@ class SubmissionCommentOut(BaseModel):
 
 
 class ManualGradeUpdate(BaseModel):
-    manual_adjustment_points: float | None = None
-    override_score: float | None = Field(default=None, ge=0.0)
+    manual_adjustment_points: float | None = Field(default=None, ge=-10000, le=10000, allow_inf_nan=False)
+    override_score: Points | None = None
     clear_override: bool = False
-    override_reason: str = ""
+    override_reason: Annotated[str, Trimmed, Field(max_length=2000)] = ""
+
+
+class TestMarkOut(BaseModel):
+    name: str
+    status: str
+    is_hidden: bool
 
 
 class SubmissionResultOut(BaseModel):
@@ -194,6 +300,25 @@ class SubmissionResultOut(BaseModel):
     max_points: float
     output_truncated: bool = False
     peak_memory_kb: int = 0
+
+
+class SubmissionSummaryOut(BaseModel):
+    id: int
+    assignment_id: int
+    student_id: int
+    student_name: str
+    student_email: str
+    language: str
+    status: str
+    total_score: float
+    max_score: float
+    late_penalty_pct: float
+    is_late: bool
+    late_days: int
+    has_override: bool
+    comment_count: int
+    submitted_at: datetime
+    marks: list[TestMarkOut] = Field(default_factory=list)
 
 
 class SubmissionOut(BaseModel):
@@ -232,7 +357,7 @@ class DryRunOut(BaseModel):
 
 
 class RegradeRequest(BaseModel):
-    reason: str = Field(default="Manual batch re-grade", min_length=1, max_length=255)
+    reason: Annotated[str, Trimmed, Field(min_length=1, max_length=255)] = "Manual batch re-grade"
 
 
 class RegradeDiffOut(BaseModel):
@@ -276,6 +401,22 @@ class SimilarityPairOut(BaseModel):
     shared_shingles: int
 
 
+class ComparedSubmissionOut(BaseModel):
+    submission_id: int
+    student_name: str
+    student_email: str
+    submitted_at: datetime
+    source_code: str
+    matching_lines: list[int]
+
+
+class SimilarityComparisonOut(BaseModel):
+    language: str
+    similarity_score: float
+    a: ComparedSubmissionOut
+    b: ComparedSubmissionOut
+
+
 class TestCaseStatOut(BaseModel):
     test_case_id: int
     name: str
@@ -294,6 +435,12 @@ class AssignmentAnalyticsOut(BaseModel):
     assignment_id: int
     assignment_title: str
     total_submissions: int
+    enrolled_count: int = 0
+    submitted_count: int = 0
+    average_score_pct: float | None = None
+    median_score_pct: float | None = None
+    score_buckets: list[int] = Field(default_factory=lambda: [0] * 10)
+    status_counts: dict[str, int] = Field(default_factory=dict)
     hardest_test_case_name: str | None = None
     hardest_test_pass_rate_pct: float | None = None
     test_stats: list[TestCaseStatOut] = Field(default_factory=list)
@@ -306,6 +453,7 @@ class GradebookEntryOut(BaseModel):
     assignment_id: int
     assignment_title: str
     grading_policy: str
+    submission_id: int | None = None
     submission_count: int
     raw_score: float
     late_penalty_pct: float
@@ -317,3 +465,4 @@ class GradebookEntryOut(BaseModel):
     max_score: float
     latest_status: str | None
     latest_submitted_at: datetime | None
+    marks: list[TestMarkOut] = Field(default_factory=list)

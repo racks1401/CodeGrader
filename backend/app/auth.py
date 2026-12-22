@@ -112,12 +112,3 @@ def ensure_assignment_access(db: Session, assignment_id: int, user: User) -> Ass
     if user.role == "student" and not assignment.is_published:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Assignment is not published")
     return assignment
-
-
-def require_enrolled_or_instructor(
-    course_id: int,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> tuple[User, Course]:
-    course = ensure_course_access(db, course_id, current_user)
-    return current_user, course

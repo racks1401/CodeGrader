@@ -4,7 +4,7 @@ import json
 from sqlalchemy.orm import Session
 
 from app.auth import hash_password
-from app.models import Assignment, Course, Enrollment, TestCase, User
+from app.models import Assignment, Course, Enrollment, SubmissionComment, TestCase, User
 from app.services.grading import evaluate_submission
 
 
@@ -43,8 +43,9 @@ def seed_database(db: Session) -> None:
 
     course = Course(
         code="CS101",
-        title="Algorithms & Automated Problem Solving",
+        title="Introduction to Algorithms",
         instructor_id=instructor.id,
+        join_code="CS101LAB",
     )
     db.add(course)
     db.flush()
@@ -75,7 +76,6 @@ def seed_database(db: Session) -> None:
         ),
     }
 
-    # Assignment 1: Two Sum I/O (5 tests)
     a1 = Assignment(
         course_id=course.id,
         title="Two Sum I/O",
@@ -103,7 +103,7 @@ def seed_database(db: Session) -> None:
         ("Sample Negative Numbers", "-3\n4 -7 1 5\n", "0 1", False, 20.0, 1),
         ("Hidden Duplicate Value", "6\n3 3\n", "0 1", True, 20.0, 2),
         ("Hidden No Solution", "10\n1 2 3 4\n", "-1", True, 20.0, 3),
-        ("Hidden Larger Input", "100\n10 20 30 40 60 70\n", "3 4", True, 20.0, 4),
+        ("Hidden Larger Input", "100\n10 20 35 40 60 75\n", "3 4", True, 20.0, 4),
     ]
     for name, stdin_t, stdout_t, hidden, pts, idx in a1_tests:
         db.add(
@@ -118,7 +118,6 @@ def seed_database(db: Session) -> None:
             )
         )
 
-    # Assignment 2: Balanced Brackets (5 tests)
     a2 = Assignment(
         course_id=course.id,
         title="Balanced Brackets",
@@ -159,7 +158,6 @@ def seed_database(db: Session) -> None:
             )
         )
 
-    # Assignment 3: Log Line Aggregator (5 tests)
     a3 = Assignment(
         course_id=course.id,
         title="Log Line Aggregator",
@@ -243,6 +241,68 @@ def seed_database(db: Session) -> None:
         "print('VALID' if ok and not stack else 'INVALID')\n"
     )
 
-    evaluate_submission(db, a1, alice, "python", two_sum_pass)
-    evaluate_submission(db, a1, bob, "python", two_sum_partial)
-    evaluate_submission(db, a2, alice, "python", brackets_pass)
+    two_sum_crash = (
+        "target = int(input())\n"
+        "nums = [int(x) for x in input().split()]\n"
+        "seen = {}\n"
+        "for i, x in enumerate(nums):\n"
+        "    print(seen[target - x], i)\n"
+        "    seen[x] = i\n"
+    )
+    brackets_renamed = (
+        "from sys import stdin\n"
+        "text = stdin.read().strip()\n"
+        "matching = {')': '(', ']': '[', '}': '{'}\n"
+        "opened = []\n"
+        "good = True\n"
+        "for c in text:\n"
+        "    if c in '([{':\n"
+        "        opened.append(c)\n"
+        "    elif c in matching:\n"
+        "        if not opened or opened.pop() != matching[c]:\n"
+        "            good = False\n"
+        "            break\n"
+        "print('VALID' if good and not opened else 'INVALID')\n"
+    )
+    brackets_counting = (
+        "s = input()\n"
+        "balance = 0\n"
+        "for ch in s:\n"
+        "    if ch in '([{':\n"
+        "        balance += 1\n"
+        "    if ch in ')]}':\n"
+        "        balance -= 1\n"
+        "print('VALID' if balance == 0 else 'INVALID')\n"
+    )
+    logs_partial = (
+        "n = int(input())\n"
+        "counts = {'INFO': 0, 'WARN': 0, 'ERROR': 0}\n"
+        "for _ in range(n):\n"
+        "    level = input().split()[0]\n"
+        "    counts[level] += 1\n"
+        "print(' '.join(f'{k}:{v}' for k, v in counts.items()))\n"
+    )
+
+    def submit(assignment, student, code, hours_ago):
+        return evaluate_submission(
+            db, assignment, student, "python", code, submitted_at=now - timedelta(hours=hours_ago)
+        )
+
+    submit(a1, charlie, two_sum_crash, 52)
+    submit(a1, bob, two_sum_crash, 49)
+    submit(a1, alice, two_sum_pass, 47)
+    partial = submit(a1, bob, two_sum_partial, 46)
+    submit(a2, bob, brackets_counting, 28)
+    submit(a2, alice, brackets_pass, 26)
+    submit(a2, charlie, brackets_renamed, 22)
+    submit(a3, alice, logs_partial, 3)
+
+    db.add(
+        SubmissionComment(
+            submission_id=partial.id,
+            author_id=instructor.id,
+            line_number=8,
+            comment_text="Right, the hidden test with no pair expects -1 here. Track whether you printed a match.",
+        )
+    )
+    db.commit()

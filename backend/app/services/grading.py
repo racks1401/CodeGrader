@@ -1,3 +1,4 @@
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -5,108 +6,146 @@ import tempfile
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.models import Assignment, Submission, SubmissionResult, TestCase, User
+from app.models import Assignment, Submission, SubmissionResult, TestCase, User, utcnow
 from app.runner.registry import canonical_language, get_runner
-from app.services.comparators import compare_outputs, normalize_whitespace
-from app.services.late_penalty import compute_effective_score, compute_late_penalty
 from app.schemas import (
+    CustomRunOut,
     DryRunOut,
     SubmissionCommentOut,
     SubmissionOut,
     SubmissionResultOut,
     TestCaseOut,
 )
+from app.services.comparators import compare_outputs, normalize_whitespace
+from app.services.late_penalty import compute_effective_score, compute_late_penalty, ensure_before_cutoff
+from app.services.run_queue import run_slot
+
+
+class NoTestCasesError(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class CaseSpec:
+    id: int
+    name: str
+    stdin_text: str
+    expected_stdout: str
+    is_hidden: bool
+    points: float
+
+
+@dataclass(frozen=True)
+class GradingSpec:
+    """Everything a run needs, copied out so no database connection is held while code runs."""
+
+    time_limit_ms: int
+    comparator_type: str
+    float_epsilon: float
+    cases: tuple[CaseSpec, ...]
+
+
+@dataclass(frozen=True)
+class CaseOutcome:
+    case: CaseSpec
+    status: str
+    stdout: str
+    stderr: str
+    duration_ms: int
+    points: float
+    output_truncated: bool
+    peak_memory_kb: int
+
+
+@dataclass
+class GradeOutcome:
+    status: str
+    max_score: float
+    compile_error: str = ""
+    raw_score: float = 0.0
+    cases: list[CaseOutcome] = field(default_factory=list)
 
 
 def normalize_output(text: str) -> str:
     return normalize_whitespace(text)
 
 
-def _execute_against_cases(
-    assignment: Assignment,
-    language: str,
-    source_code: str,
-    test_cases: list[TestCase],
-) -> tuple[str, str, list[dict], float, float]:
-    canon_lang = canonical_language(language)
-    runner = get_runner(canon_lang)
-    total_possible = sum(tc.points for tc in test_cases) if test_cases else assignment.max_score
+def build_grading_spec(assignment: Assignment, public_only: bool = False) -> GradingSpec:
+    cases = sorted(assignment.test_cases, key=lambda tc: (tc.order_index, tc.id))
+    return GradingSpec(
+        time_limit_ms=assignment.time_limit_ms,
+        comparator_type=assignment.comparator_type,
+        float_epsilon=assignment.float_epsilon,
+        cases=tuple(
+            CaseSpec(tc.id, tc.name, tc.stdin_text, tc.expected_stdout, tc.is_hidden, tc.points)
+            for tc in cases
+            if not (public_only and tc.is_hidden)
+        ),
+    )
 
-    temp_dir = tempfile.TemporaryDirectory(prefix="codegrader_")
-    try:
-        workdir = Path(temp_dir.name)
+
+def grade_source(
+    spec: GradingSpec, language: str, source_code: str, reject_when_full: bool = True
+) -> GradeOutcome:
+    runner = get_runner(language)
+    possible = round(sum(case.points for case in spec.cases), 2)
+    with run_slot(reject_when_full), _workdir() as tmp:
+        workdir = Path(tmp)
         compiled = runner.prepare(workdir, source_code, settings.compile_timeout_ms)
         if not compiled.success:
-            return "compile_error", compiled.error_excerpt, [], 0.0, total_possible
+            return GradeOutcome("compile_error", possible, compile_error=compiled.error_excerpt)
+        outcomes = [_grade_case(runner, workdir, compiled, spec, case) for case in spec.cases]
 
-        rows: list[dict] = []
-        total_awarded = 0.0
-        pass_count = 0
-        timeout_count = 0
-        runtime_err_count = 0
+    return GradeOutcome(
+        status=_overall_status([o.status for o in outcomes]),
+        max_score=possible,
+        raw_score=round(sum(o.points for o in outcomes), 2),
+        cases=outcomes,
+    )
 
-        for tc in test_cases:
-            run_res = runner.run_case(
-                workdir=workdir,
-                compile_result=compiled,
-                stdin_text=tc.stdin_text,
-                time_limit_ms=assignment.time_limit_ms,
-            )
-            if run_res.status == "timeout":
-                tc_status = "timeout"
-                awarded = 0.0
-                timeout_count += 1
-            elif run_res.status == "runtime_error":
-                tc_status = "runtime_error"
-                awarded = 0.0
-                runtime_err_count += 1
-            else:
-                matched = compare_outputs(
-                    actual=run_res.stdout,
-                    expected=tc.expected_stdout,
-                    comparator_type=assignment.comparator_type,
-                    float_epsilon=assignment.float_epsilon,
-                )
-                if matched:
-                    tc_status = "pass"
-                    awarded = tc.points
-                    pass_count += 1
-                else:
-                    tc_status = "fail"
-                    awarded = 0.0
 
-            total_awarded += awarded
-            rows.append(
-                {
-                    "test_case": tc,
-                    "status": tc_status,
-                    "actual_stdout": run_res.stdout,
-                    "stderr_excerpt": run_res.stderr,
-                    "duration_ms": run_res.duration_ms,
-                    "points_awarded": awarded,
-                    "output_truncated": run_res.output_truncated,
-                    "peak_memory_kb": run_res.peak_memory_kb,
-                }
-            )
+def _workdir() -> tempfile.TemporaryDirectory:
+    return tempfile.TemporaryDirectory(prefix="codegrader_", ignore_cleanup_errors=True)
 
-        total_cases = len(test_cases)
-        if total_cases > 0 and pass_count == total_cases:
-            overall_status = "passed"
-        elif pass_count > 0:
-            overall_status = "partial"
-        elif timeout_count == total_cases and total_cases > 0:
-            overall_status = "timeout"
-        elif runtime_err_count > 0 and pass_count == 0:
-            overall_status = "runtime_error"
-        else:
-            overall_status = "failed"
 
-        return overall_status, "", rows, round(total_awarded, 2), round(total_possible, 2)
-    finally:
-        try:
-            temp_dir.cleanup()
-        except Exception:
-            pass
+def _grade_case(runner, workdir: Path, compiled, spec: GradingSpec, case: CaseSpec) -> CaseOutcome:
+    output_cap = max(settings.max_output_bytes, 2 * len(case.expected_stdout.encode("utf-8")))
+    run = runner.run_case(
+        workdir=workdir,
+        compile_result=compiled,
+        stdin_text=case.stdin_text,
+        time_limit_ms=spec.time_limit_ms,
+        max_output_bytes=output_cap,
+    )
+    status = run.status
+    if status == "ok":
+        matched = not run.stdout_truncated and compare_outputs(
+            run.stdout, case.expected_stdout, spec.comparator_type, spec.float_epsilon
+        )
+        status = "pass" if matched else "fail"
+    return CaseOutcome(
+        case=case,
+        status=status,
+        stdout=run.stdout,
+        stderr=run.stderr,
+        duration_ms=run.duration_ms,
+        points=case.points if status == "pass" else 0.0,
+        output_truncated=run.output_truncated,
+        peak_memory_kb=run.peak_memory_kb,
+    )
+
+
+def _overall_status(statuses: list[str]) -> str:
+    passed = statuses.count("pass")
+    if statuses and passed == len(statuses):
+        return "passed"
+    if passed:
+        return "partial"
+    if statuses and statuses.count("timeout") == len(statuses):
+        return "timeout"
+    if "runtime_error" in statuses:
+        return "runtime_error"
+    return "failed"
 
 
 def evaluate_submission(
@@ -118,168 +157,129 @@ def evaluate_submission(
     submitted_at: datetime | None = None,
 ) -> Submission:
     sub_time = submitted_at or datetime.now(timezone.utc)
-    canon_lang = canonical_language(language)
-    test_cases = (
-        db.query(TestCase)
-        .filter(TestCase.assignment_id == assignment.id)
-        .order_by(TestCase.order_index, TestCase.id)
-        .all()
-    )
+    language = canonical_language(language)
+    ensure_before_cutoff(assignment.hard_cutoff_at, sub_time)
+    spec = build_grading_spec(assignment)
+    if not spec.cases:
+        raise NoTestCasesError("This assignment has no test cases yet")
 
-    overall_status, compile_err, rows, raw_score, total_possible = _execute_against_cases(
-        assignment=assignment,
-        language=canon_lang,
-        source_code=source_code,
-        test_cases=test_cases,
-    )
-
-    late_res = compute_late_penalty(
-        due_at=assignment.due_at,
-        grace_minutes=assignment.grace_minutes,
-        late_penalty_per_day_pct=assignment.late_penalty_per_day_pct,
-        hard_cutoff_at=assignment.hard_cutoff_at,
-        submitted_at=sub_time,
-        raw_score=raw_score,
-    )
+    db.commit()
+    graded_at = utcnow()
+    outcome = grade_source(spec, language, source_code)
 
     submission = Submission(
         assignment_id=assignment.id,
         student_id=student.id,
-        language=canon_lang,
+        language=language,
         source_code=source_code,
-        status=overall_status,
-        raw_score=raw_score,
-        late_penalty_pct=late_res.penalty_pct,
-        final_score=late_res.final_score,
-        total_score=late_res.final_score,
-        max_score=total_possible,
-        is_late=late_res.is_late,
-        late_days=late_res.late_days,
-        compile_error_excerpt=compile_err,
         submitted_at=sub_time,
+        manual_adjustment_points=0.0,
     )
-    db.add(submission)
-    db.flush()
-
-    for row in rows:
-        tc: TestCase = row["test_case"]
-        db.add(
-            SubmissionResult(
-                submission_id=submission.id,
-                test_case_id=tc.id,
-                status=row["status"],
-                actual_stdout=row["actual_stdout"],
-                stderr_excerpt=row["stderr_excerpt"],
-                duration_ms=row["duration_ms"],
-                points_awarded=row["points_awarded"],
-                output_truncated=row["output_truncated"],
-                peak_memory_kb=row["peak_memory_kb"],
-            )
-        )
-
+    apply_outcome(db, assignment, submission, outcome, graded_at)
     db.commit()
     db.refresh(submission)
     return submission
 
 
-def reevaluate_existing_submission(db: Session, assignment: Assignment, submission: Submission) -> None:
-    test_cases = (
-        db.query(TestCase)
-        .filter(TestCase.assignment_id == assignment.id)
-        .order_by(TestCase.order_index, TestCase.id)
-        .all()
-    )
-    overall_status, compile_err, rows, raw_score, total_possible = _execute_against_cases(
-        assignment=assignment,
-        language=submission.language,
-        source_code=submission.source_code,
-        test_cases=test_cases,
-    )
-
-    # Recompute penalty against original submitted_at (bypassing cutoff since already submitted)
-    late_res = compute_late_penalty(
+def apply_outcome(
+    db: Session, assignment: Assignment, submission: Submission, outcome: GradeOutcome, graded_at: datetime
+) -> None:
+    late = compute_late_penalty(
         due_at=assignment.due_at,
         grace_minutes=assignment.grace_minutes,
         late_penalty_per_day_pct=assignment.late_penalty_per_day_pct,
         hard_cutoff_at=None,
         submitted_at=submission.submitted_at,
-        raw_score=raw_score,
+        raw_score=outcome.raw_score,
     )
-
-    db.query(SubmissionResult).filter(SubmissionResult.submission_id == submission.id).delete()
-    for row in rows:
-        tc: TestCase = row["test_case"]
-        db.add(
-            SubmissionResult(
-                submission_id=submission.id,
-                test_case_id=tc.id,
-                status=row["status"],
-                actual_stdout=row["actual_stdout"],
-                stderr_excerpt=row["stderr_excerpt"],
-                duration_ms=row["duration_ms"],
-                points_awarded=row["points_awarded"],
-                output_truncated=row["output_truncated"],
-                peak_memory_kb=row["peak_memory_kb"],
-            )
-        )
-
-    submission.status = overall_status
-    submission.compile_error_excerpt = compile_err
-    submission.raw_score = raw_score
-    submission.late_penalty_pct = late_res.penalty_pct
-    submission.final_score = late_res.final_score
-    submission.is_late = late_res.is_late
-    submission.late_days = late_res.late_days
-    submission.max_score = total_possible
+    submission.status = outcome.status
+    submission.compile_error_excerpt = outcome.compile_error
+    submission.raw_score = outcome.raw_score
+    submission.max_score = outcome.max_score
+    submission.late_penalty_pct = late.penalty_pct
+    submission.final_score = late.final_score
+    submission.is_late = late.is_late
+    submission.late_days = late.late_days
+    submission.graded_at = graded_at
     submission.total_score = compute_effective_score(submission)
 
-
-def run_public_dry_run(
-    db: Session,
-    assignment: Assignment,
-    language: str,
-    source_code: str,
-) -> DryRunOut:
-    canon_lang = canonical_language(language)
-    public_cases = (
-        db.query(TestCase)
-        .filter(TestCase.assignment_id == assignment.id, TestCase.is_hidden.is_(False))
-        .order_by(TestCase.order_index, TestCase.id)
-        .all()
-    )
-    overall_status, compile_err, rows, public_score, public_max = _execute_against_cases(
-        assignment=assignment,
-        language=canon_lang,
-        source_code=source_code,
-        test_cases=public_cases,
-    )
-    serialized_results = [
-        SubmissionResultOut(
-            id=idx + 1,
-            test_case_id=row["test_case"].id,
-            test_case_name=row["test_case"].name,
-            is_hidden=False,
-            status=row["status"],
-            stdin_text=row["test_case"].stdin_text,
-            expected_stdout=row["test_case"].expected_stdout,
-            actual_stdout=row["actual_stdout"],
-            stderr_excerpt=row["stderr_excerpt"],
-            duration_ms=row["duration_ms"],
-            points_awarded=row["points_awarded"],
-            max_points=row["test_case"].points,
-            output_truncated=row["output_truncated"],
-            peak_memory_kb=row["peak_memory_kb"],
+    existing_ids = {
+        row.id for row in db.query(TestCase.id).filter(TestCase.assignment_id == submission.assignment_id)
+    }
+    submission.results = [
+        SubmissionResult(
+            test_case_id=item.case.id,
+            status=item.status,
+            actual_stdout=item.stdout,
+            stderr_excerpt=item.stderr,
+            duration_ms=item.duration_ms,
+            points_awarded=item.points,
+            output_truncated=item.output_truncated,
+            peak_memory_kb=item.peak_memory_kb,
         )
-        for idx, row in enumerate(rows)
+        for item in outcome.cases
+        if item.case.id in existing_ids
     ]
+    db.add(submission)
+
+
+def run_sample_tests(
+    db: Session, assignment: Assignment, language: str, source_code: str, include_hidden: bool = False
+) -> DryRunOut:
+    assignment_id = assignment.id
+    spec = build_grading_spec(assignment, public_only=not include_hidden)
+    if not spec.cases:
+        raise NoTestCasesError("There are no public tests to run, try custom input instead")
+    db.commit()
+    outcome = grade_source(spec, language, source_code)
     return DryRunOut(
-        assignment_id=assignment.id,
-        language=canon_lang,
-        status=overall_status,
-        compile_error_excerpt=compile_err,
-        public_score=public_score,
-        public_max_score=public_max,
-        results=serialized_results,
+        assignment_id=assignment_id,
+        language=canonical_language(language),
+        status=outcome.status,
+        compile_error_excerpt=outcome.compile_error,
+        public_score=outcome.raw_score,
+        public_max_score=outcome.max_score,
+        results=[
+            SubmissionResultOut(
+                id=idx,
+                test_case_id=item.case.id,
+                test_case_name=item.case.name,
+                is_hidden=item.case.is_hidden,
+                status=item.status,
+                stdin_text=item.case.stdin_text,
+                expected_stdout=item.case.expected_stdout,
+                actual_stdout=item.stdout,
+                stderr_excerpt=item.stderr,
+                duration_ms=item.duration_ms,
+                points_awarded=item.points,
+                max_points=item.case.points,
+                output_truncated=item.output_truncated,
+                peak_memory_kb=item.peak_memory_kb,
+            )
+            for idx, item in enumerate(outcome.cases, start=1)
+        ],
+    )
+
+
+def run_custom_input(
+    db: Session, assignment: Assignment, language: str, source_code: str, stdin_text: str
+) -> CustomRunOut:
+    time_limit_ms = assignment.time_limit_ms
+    db.commit()
+    runner = get_runner(language)
+    with run_slot(), _workdir() as tmp:
+        workdir = Path(tmp)
+        compiled = runner.prepare(workdir, source_code, settings.compile_timeout_ms)
+        if not compiled.success:
+            return CustomRunOut(status="compile_error", compile_error_excerpt=compiled.error_excerpt)
+        run = runner.run_case(workdir, compiled, stdin_text, time_limit_ms)
+    return CustomRunOut(
+        status=run.status,
+        stdout=run.stdout,
+        stderr=run.stderr,
+        duration_ms=run.duration_ms,
+        peak_memory_kb=run.peak_memory_kb,
+        output_truncated=run.output_truncated,
     )
 
 
@@ -298,11 +298,11 @@ def serialize_test_case(tc: TestCase, is_instructor: bool) -> TestCaseOut:
 
 
 def serialize_submission(submission: Submission, is_instructor: bool) -> SubmissionOut:
-    result_items: list[SubmissionResultOut] = []
+    results: list[SubmissionResultOut] = []
     for res in submission.results:
         tc = res.test_case
         hide = tc.is_hidden and not is_instructor
-        result_items.append(
+        results.append(
             SubmissionResultOut(
                 id=res.id,
                 test_case_id=res.test_case_id,
@@ -321,30 +321,16 @@ def serialize_submission(submission: Submission, is_instructor: bool) -> Submiss
             )
         )
 
-    comments_out = [
-        SubmissionCommentOut(
-            id=c.id,
-            submission_id=c.submission_id,
-            author_id=c.author_id,
-            author_name=c.author.name if c.author else "Instructor",
-            line_number=c.line_number,
-            comment_text=c.comment_text,
-            created_at=c.created_at,
-        )
-        for c in submission.comments
-    ]
-
-    effective_total = compute_effective_score(submission)
     return SubmissionOut(
         id=submission.id,
         assignment_id=submission.assignment_id,
         student_id=submission.student_id,
-        student_name=submission.student.name if submission.student else None,
-        student_email=submission.student.email if submission.student else None,
+        student_name=submission.student.name,
+        student_email=submission.student.email,
         language=submission.language,
         source_code=submission.source_code,
         status=submission.status,
-        total_score=effective_total,
+        total_score=compute_effective_score(submission),
         max_score=submission.max_score,
         raw_score=submission.raw_score,
         late_penalty_pct=submission.late_penalty_pct,
@@ -356,6 +342,17 @@ def serialize_submission(submission: Submission, is_instructor: bool) -> Submiss
         override_reason=submission.override_reason,
         compile_error_excerpt=submission.compile_error_excerpt,
         submitted_at=submission.submitted_at,
-        results=result_items,
-        comments=comments_out,
+        results=results,
+        comments=[
+            SubmissionCommentOut(
+                id=c.id,
+                submission_id=c.submission_id,
+                author_id=c.author_id,
+                author_name=c.author.name,
+                line_number=c.line_number,
+                comment_text=c.comment_text,
+                created_at=c.created_at,
+            )
+            for c in submission.comments
+        ],
     )

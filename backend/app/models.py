@@ -9,6 +9,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    TypeDecorator,
     UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -20,6 +21,21 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class UTCDateTime(TypeDecorator):
+    """SQLite drops the offset, so convert to UTC on write and put it back on read."""
+
+    impl = DateTime(timezone=True)
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+    def process_result_value(self, value, dialect):
+        return self.process_bind_param(value, dialect)
+
+
 class User(Base):
     __tablename__ = "users"
 
@@ -28,7 +44,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(String(255), unique=True, nullable=False, index=True)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[str] = mapped_column(String(20), nullable=False, index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     taught_courses: Mapped[list["Course"]] = relationship(
         back_populates="instructor", cascade="all, delete-orphan"
@@ -50,7 +66,8 @@ class Course(Base):
     instructor_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    join_code: Mapped[str | None] = mapped_column(String(12), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     instructor: Mapped["User"] = relationship(back_populates="taught_courses")
     enrollments: Mapped[list["Enrollment"]] = relationship(
@@ -74,7 +91,7 @@ class Enrollment(Base):
     student_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     course: Mapped["Course"] = relationship(back_populates="enrollments")
     student: Mapped["User"] = relationship(back_populates="enrollments")
@@ -92,18 +109,19 @@ class Assignment(Base):
     allowed_languages: Mapped[str] = mapped_column(String(100), default="python", nullable=False)
     time_limit_ms: Mapped[int] = mapped_column(Integer, default=2000, nullable=False)
     max_score: Mapped[float] = mapped_column(Float, default=100.0, nullable=False)
-    due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    due_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     is_published: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
-    # V2 fields
     comparator_type: Mapped[str] = mapped_column(String(40), default="whitespace_normalized", nullable=False)
     float_epsilon: Mapped[float] = mapped_column(Float, default=1e-6, nullable=False)
     grace_minutes: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     late_penalty_per_day_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
-    hard_cutoff_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    hard_cutoff_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
     grading_policy: Mapped[str] = mapped_column(String(20), default="best", nullable=False)
     starter_code_json: Mapped[str] = mapped_column(Text, default="{}", nullable=False)
+    max_attempts: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    grading_changed_at: Mapped[datetime | None] = mapped_column(UTCDateTime, nullable=True)
 
     course: Mapped["Course"] = relationship(back_populates="assignments")
     test_cases: Mapped[list["TestCase"]] = relationship(
@@ -121,6 +139,12 @@ class Assignment(Base):
         cascade="all, delete-orphan",
         order_by="RegradeRun.created_at.desc()",
     )
+
+    @property
+    def total_points(self) -> float:
+        if not self.test_cases:
+            return self.max_score
+        return round(sum(tc.points for tc in self.test_cases), 2)
 
 
 class TestCase(Base):
@@ -163,9 +187,8 @@ class Submission(Base):
     total_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     max_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     compile_error_excerpt: Mapped[str] = mapped_column(Text, default="", nullable=False)
-    submitted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    submitted_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
-    # V2 fields
     raw_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     late_penalty_pct: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     final_score: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
@@ -174,6 +197,7 @@ class Submission(Base):
     manual_adjustment_points: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     override_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     override_reason: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    graded_at: Mapped[datetime | None] = mapped_column(UTCDateTime, default=utcnow, nullable=True)
 
     assignment: Mapped["Assignment"] = relationship(back_populates="submissions")
     student: Mapped["User"] = relationship(back_populates="submissions")
@@ -203,7 +227,6 @@ class SubmissionResult(Base):
     duration_ms: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     points_awarded: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
 
-    # V2 telemetry fields
     output_truncated: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     peak_memory_kb: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
 
@@ -224,7 +247,7 @@ class RegradeRun(Base):
     reason: Mapped[str] = mapped_column(String(255), default="Test suite updated", nullable=False)
     total_submissions: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     changed_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     assignment: Mapped["Assignment"] = relationship(back_populates="regrade_runs")
     triggered_by: Mapped["User"] = relationship()
@@ -269,7 +292,7 @@ class SubmissionComment(Base):
     )
     line_number: Mapped[int] = mapped_column(Integer, nullable=False)
     comment_text: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=utcnow, nullable=False)
 
     submission: Mapped["Submission"] = relationship(back_populates="comments")
     author: Mapped["User"] = relationship()

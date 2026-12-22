@@ -8,6 +8,10 @@ def normalize_line_endings(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _drop_final_newline(text: str) -> str:
+    return normalize_line_endings(text).removesuffix("\n")
+
+
 def normalize_whitespace(text: str) -> str:
     lines = normalize_line_endings(text).split("\n")
     return "\n".join(line.rstrip() for line in lines).strip()
@@ -41,7 +45,7 @@ def compare_outputs(
     mode = comparator_type or "whitespace_normalized"
 
     if mode == "exact":
-        return normalize_line_endings(actual) == normalize_line_endings(expected)
+        return _drop_final_newline(actual) == _drop_final_newline(expected)
 
     if mode == "whitespace_normalized":
         return normalize_whitespace(actual) == normalize_whitespace(expected)

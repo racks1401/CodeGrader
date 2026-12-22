@@ -25,6 +25,14 @@ class LatePenaltyResult:
     final_score: float
 
 
+def ensure_before_cutoff(hard_cutoff_at: datetime | None, submitted_at: datetime) -> None:
+    cutoff_utc = _to_utc(hard_cutoff_at)
+    if cutoff_utc is not None and _to_utc(submitted_at) > cutoff_utc:
+        raise HardCutoffExceededError(
+            f"Submissions closed on {cutoff_utc.strftime('%d %b %Y at %H:%M')} UTC"
+        )
+
+
 def compute_late_penalty(
     due_at: datetime | None,
     grace_minutes: int,
@@ -35,13 +43,7 @@ def compute_late_penalty(
 ) -> LatePenaltyResult:
     sub_utc = _to_utc(submitted_at)
     due_utc = _to_utc(due_at)
-    cutoff_utc = _to_utc(hard_cutoff_at)
-
-    assert sub_utc is not None
-    if cutoff_utc is not None and sub_utc > cutoff_utc:
-        raise HardCutoffExceededError(
-            f"Hard cutoff ({cutoff_utc.isoformat()}) has passed; submissions are closed"
-        )
+    ensure_before_cutoff(hard_cutoff_at, submitted_at)
 
     if due_utc is None:
         return LatePenaltyResult(
